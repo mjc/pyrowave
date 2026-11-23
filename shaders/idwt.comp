@@ -92,7 +92,8 @@ void inverse_transform8x2()
 
     ivec2 local_coord = ivec2(8 * (local_index % 4u), local_index / 4u);
 
-    for (int i = 0; i < PADDED_SIZE; i += 2)
+    values[1] = load_shared(local_coord.y, local_coord.x + 1) * inv_K;
+    for (int i = 2; i < PADDED_SIZE; i += 2)
     {
         VEC2 v0 = load_shared(local_coord.y, local_coord.x + i + 0);
         VEC2 v1 = load_shared(local_coord.y, local_coord.x + i + 1);
@@ -141,7 +142,8 @@ void inverse_transform4x2(bool active_lane, int y_offset)
 
     if (active_lane)
     {
-        for (int i = 0; i < PADDED_SIZE; i += 2)
+        values[1] = load_shared(local_coord.y, local_coord.x + 1) * inv_K;
+        for (int i = 2; i < PADDED_SIZE; i += 2)
         {
             VEC2 v0 = load_shared(local_coord.y, local_coord.x + i + 0);
             VEC2 v1 = load_shared(local_coord.y, local_coord.x + i + 1);
@@ -214,7 +216,8 @@ void inverse_transform8x2_and_store()
 
     ivec2 local_coord = ivec2(8 * (local_index % 4u), local_index / 4u);
 
-    for (int i = 0; i < PADDED_SIZE; i += 2)
+    values[1] = load_shared(local_coord.y, local_coord.x + 1) * inv_K;
+    for (int i = 2; i < PADDED_SIZE; i += 2)
     {
         VEC2 v0 = load_shared(local_coord.y, local_coord.x + i + 0);
         VEC2 v1 = load_shared(local_coord.y, local_coord.x + i + 1);
