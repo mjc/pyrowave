@@ -133,28 +133,50 @@ void WaveletBuffers::allocate_images_fragment()
 
 void WaveletBuffers::allocate_images()
 {
+	int prec = Configuration::get().get_precision();
+	int total_levels = packed_2x2_wavelets ? DecompositionLevels - 1 : DecompositionLevels;
+	int dim_shift = packed_2x2_wavelets ? 2 : 1;
+	VkFormat fp16_fmt = packed_2x2_wavelets ? VK_FORMAT_R16G16B16A16_SFLOAT : VK_FORMAT_R16_SFLOAT;
+	VkFormat fp32_fmt = packed_2x2_wavelets ? VK_FORMAT_R32G32B32A32_SFLOAT : VK_FORMAT_R32_SFLOAT;
+
+	// When packed_2x2_wavelets is enabled, levels 0..DecompositionLevels-2 are
+	// guaranteed even in both dimensions (aligned_width/height are multiples of 32),
+	// so we pack 2x2 spatial quads into RGBA texels. The coarsest level may have
+	// odd dimensions and stays scalar in wavelet_img_coarsest.
 	auto info = ImageCreateInfo::immutable_2d_image(
-			aligned_width / 2, aligned_height / 2,
-			Configuration::get().get_precision() == 2 ? VK_FORMAT_R32_SFLOAT : VK_FORMAT_R16_SFLOAT);
+			aligned_width >> dim_shift, aligned_height >> dim_shift,
+			prec == 2 ? fp32_fmt : fp16_fmt);
 	info.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT |
 	             VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
 	info.initial_layout = VK_IMAGE_LAYOUT_UNDEFINED;
 	info.layers = NumFrequencyBandsPerLevel * NumComponents;
 	info.layout = ImageLayout::General;
-	info.levels = Configuration::get().get_precision() != 1 ? DecompositionLevels : WaveletFP16Levels;
+	info.levels = prec != 1 ? total_levels : WaveletFP16Levels;
 
 	wavelet_img_high_res = device->create_image(info);
-	device->set_name(*wavelet_img_high_res, "wavelet-buffer-high-res");
+	device->set_name(*wavelet_img_high_res,
+	                 packed_2x2_wavelets ? "wavelet-buffer-high-res-2x2" : "wavelet-buffer-high-res");
 
-	if (Configuration::get().get_precision() == 1)
+	if (prec == 1)
 	{
 		// For the lowest level bands, we want to maintain precision as much as possible and bandwidth here is trivial.
-		info.levels = DecompositionLevels - info.levels;
-		info.format = VK_FORMAT_R32_SFLOAT;
+		info.levels = total_levels - WaveletFP16Levels;
+		info.format = fp32_fmt;
 		info.width >>= WaveletFP16Levels;
 		info.height >>= WaveletFP16Levels;
 		wavelet_img_low_res = device->create_image(info);
-		device->set_name(*wavelet_img_low_res, "wavelet-buffer-low-res");
+		device->set_name(*wavelet_img_low_res,
+		                 packed_2x2_wavelets ? "wavelet-buffer-low-res-2x2" : "wavelet-buffer-low-res");
+	}
+
+	if (packed_2x2_wavelets)
+	{
+		info.width = aligned_width >> DecompositionLevels;
+		info.height = aligned_height >> DecompositionLevels;
+		info.format = prec == 0 ? VK_FORMAT_R16_SFLOAT : VK_FORMAT_R32_SFLOAT;
+		info.levels = 1;
+		wavelet_img_coarsest = device->create_image(info);
+		device->set_name(*wavelet_img_coarsest, "wavelet-buffer-coarsest");
 	}
 
 	for (int level = 0; level < DecompositionLevels; level++)
@@ -163,7 +185,12 @@ void WaveletBuffers::allocate_images()
 		view_info.levels = 1;
 		view_info.aspect = VK_IMAGE_ASPECT_COLOR_BIT;
 
-		if (Configuration::get().get_precision() != 1 || level < WaveletFP16Levels)
+		if (wavelet_img_coarsest && level == DecompositionLevels - 1)
+		{
+			view_info.base_level = 0;
+			view_info.image = wavelet_img_coarsest.get();
+		}
+		else if (prec != 1 || level < WaveletFP16Levels)
 		{
 			view_info.base_level = level;
 			view_info.image = wavelet_img_high_res.get();
@@ -223,8 +250,8 @@ void WaveletBuffers::init_block_meta()
 
 			for (int band = (level == DecompositionLevels - 1 ? 0 : 1); band < 4; band++)
 			{
-				uint32_t level_width = wavelet_img_high_res->get_width(level);
-				uint32_t level_height = wavelet_img_high_res->get_height(level);
+				uint32_t level_width = get_level_width(level);
+				uint32_t level_height = get_level_height(level);
 
 				int blocks_x_8x8 = (level_width + 7) / 8;
 				int blocks_y_8x8 = (level_height + 7) / 8;
@@ -254,13 +281,15 @@ static bool device_prefers_ssbo_payload(const Device &device)
 	       driver_id == VK_DRIVER_ID_MOLTENVK;
 }
 
-bool WaveletBuffers::init(Device *device_, int width_, int height_, ChromaSubsampling chroma_, bool fragment_path_)
+bool WaveletBuffers::init(Device *device_, int width_, int height_, ChromaSubsampling chroma_, bool fragment_path_,
+                          bool packed_2x2_wavelets_)
 {
 	device = device_;
 	width = width_;
 	height = height_;
 	chroma = chroma_;
 	fragment_path = fragment_path_;
+	packed_2x2_wavelets = packed_2x2_wavelets_ && !fragment_path_;
 
 	aligned_width = align(width, Alignment);
 	aligned_height = align(height, Alignment);
