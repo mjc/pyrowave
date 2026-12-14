@@ -144,6 +144,9 @@ struct Decoder::Impl final : public WaveletBuffers
 
 	void upload_payload(CommandBuffer &cmd);
 	bool upload_payload_uma(CommandBuffer &cmd);
+	BufferHandle create_uma_payload_buffer(VkDeviceSize size);
+	uint32_t count_active_hf_blocks() const;
+	void pack_active_blocks(ActiveBlockEntry *dst);
 	void begin_uma_payload_write();
 	void discard_uma_payload_write();
 	void build_static_edge_wg_lists();
@@ -221,6 +224,49 @@ void Decoder::Impl::upload_payload(CommandBuffer &cmd)
 		memcpy(cmd.update_buffer(*payload_data, 0, required_size), payload_data_cpu.data(), required_size);
 }
 
+BufferHandle Decoder::Impl::create_uma_payload_buffer(VkDeviceSize size)
+{
+	BufferCreateInfo bufinfo;
+	bufinfo.size = size;
+	bufinfo.usage =
+		VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+		VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT |
+		VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+		VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+	bufinfo.domain = uma_domain;
+	BufferHandle buf = device->create_buffer(bufinfo);
+	if (buf)
+		device->set_name(*buf, "payload-data-uma");
+	return buf;
+}
+
+uint32_t Decoder::Impl::count_active_hf_blocks() const
+{
+	uint32_t total_entries = 0;
+	for (int l = 0; l < DecompositionLevels - 1; l++)
+		for (int c = 0; c < NumComponents; c++)
+			total_entries += active_hf_blocks[c][l];
+	return total_entries;
+}
+
+void Decoder::Impl::pack_active_blocks(ActiveBlockEntry *dst)
+{
+	uint32_t entry_offset = 0;
+	for (int l = 0; l < DecompositionLevels - 1; l++)
+	{
+		for (int c = 0; c < NumComponents; c++)
+		{
+			active_block_offset[c][l] = entry_offset;
+			const uint32_t count = active_hf_blocks[c][l];
+			if (count > 0)
+			{
+				memcpy(dst + entry_offset, active_block_list[c][l].data(), count * sizeof(ActiveBlockEntry));
+				entry_offset += count;
+			}
+		}
+	}
+}
+
 void Decoder::Impl::discard_uma_payload_write()
 {
 	if (uma_payload_write_ptr && uma_payload_data[uma_slot])
@@ -266,20 +312,11 @@ void Decoder::Impl::begin_uma_payload_write()
 	auto &payload_buf = uma_payload_data[uma_slot];
 	if (!payload_buf)
 	{
-		BufferCreateInfo bufinfo;
 		// Pre-size ring slots to hold typical frames without mid-frame reallocations.
 		VkDeviceSize initial_bytes = std::max<VkDeviceSize>(256 * 1024, VkDeviceSize(aligned_width) * VkDeviceSize(aligned_height) / 2);
-		bufinfo.size = initial_bytes;
-		bufinfo.usage =
-			VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
-			VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT |
-			VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
-			VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-		bufinfo.domain = uma_domain;
-		payload_buf = device->create_buffer(bufinfo);
+		payload_buf = create_uma_payload_buffer(initial_bytes);
 		if (!payload_buf)
 			return;
-		device->set_name(*payload_buf, "payload-data-uma");
 	}
 
 	uma_payload_write_ptr = static_cast<uint32_t *>(device->map_host_buffer(*payload_buf, MEMORY_ACCESS_WRITE_BIT));
@@ -304,38 +341,27 @@ bool Decoder::Impl::upload_payload_uma(CommandBuffer &cmd)
 			uma_slot = prev_slot;
 			return true;
 		}
-		else
-		{
-			uma_slot = (uma_slot + 1) % kUmaRingSlots;
-			auto &dst_buf = uma_payload_data[uma_slot];
-			if (!dst_buf || total_padded > dst_buf->get_create_info().size)
-			{
-				BufferCreateInfo bufinfo;
-				bufinfo.size = std::max<VkDeviceSize>(64 * 1024, total_padded * 2);
-				bufinfo.usage =
-					VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
-					VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT |
-					VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
-					VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-				bufinfo.domain = uma_domain;
-				dst_buf = device->create_buffer(bufinfo);
-				if (!dst_buf)
-					return false;
-				device->set_name(*dst_buf, "payload-data-uma");
-			}
-			if (prev_bytes > 0 && uma_payload_data[prev_slot])
-				cmd.copy_buffer(*dst_buf, 0, *uma_payload_data[prev_slot], 0, prev_bytes);
-			if (tail_size > 0)
-				memcpy(cmd.update_buffer(*dst_buf, prev_bytes, tail_size), payload_data_cpu.data(), tail_size);
-			memset(cmd.update_buffer(*dst_buf, total_size, 16), 0, 16);
-			cmd.barrier(VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
-			            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
 
-			uma_submitted_slot = uma_slot;
-			uma_submitted_bytes = total_size;
-			uma_payload_written_words = size_t(total_size / sizeof(uint32_t));
-			payload_data_cpu.clear();
+		uma_slot = (uma_slot + 1) % kUmaRingSlots;
+		auto &dst_buf = uma_payload_data[uma_slot];
+		if (!dst_buf || total_padded > dst_buf->get_create_info().size)
+		{
+			dst_buf = create_uma_payload_buffer(std::max<VkDeviceSize>(64 * 1024, total_padded * 2));
+			if (!dst_buf)
+				return false;
 		}
+		if (prev_bytes > 0 && uma_payload_data[prev_slot])
+			cmd.copy_buffer(*dst_buf, 0, *uma_payload_data[prev_slot], 0, prev_bytes);
+		if (tail_size > 0)
+			memcpy(cmd.update_buffer(*dst_buf, prev_bytes, tail_size), payload_data_cpu.data(), tail_size);
+		memset(cmd.update_buffer(*dst_buf, total_size, 16), 0, 16);
+		cmd.barrier(VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+		            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
+
+		uma_submitted_slot = uma_slot;
+		uma_submitted_bytes = total_size;
+		uma_payload_written_words = size_t(total_size / sizeof(uint32_t));
+		payload_data_cpu.clear();
 	}
 	else
 	{
@@ -346,18 +372,9 @@ bool Decoder::Impl::upload_payload_uma(CommandBuffer &cmd)
 		auto &payload_buf = uma_payload_data[uma_slot];
 		if (!payload_buf || required_size_padded > payload_buf->get_create_info().size)
 		{
-			BufferCreateInfo bufinfo;
-			bufinfo.size = std::max<VkDeviceSize>(64 * 1024, required_size_padded * 2);
-			bufinfo.usage =
-				VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
-				VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT |
-				VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
-				VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-			bufinfo.domain = uma_domain;
-			BufferHandle new_buf = device->create_buffer(bufinfo);
+			BufferHandle new_buf = create_uma_payload_buffer(std::max<VkDeviceSize>(64 * 1024, required_size_padded * 2));
 			if (!new_buf)
 				return false;
-			device->set_name(*new_buf, "payload-data-uma");
 
 			if (uma_payload_write_ptr && payload_buf)
 			{
@@ -427,30 +444,13 @@ bool Decoder::Impl::upload_payload_uma(CommandBuffer &cmd)
 
 	if (packed_2x2_wavelets && uma_active_blocks[uma_slot])
 	{
-		uint32_t total_entries = 0;
-		for (int l = 0; l < DecompositionLevels - 1; l++)
-			for (int c = 0; c < NumComponents; c++)
-				total_entries += active_hf_blocks[c][l];
-
+		const uint32_t total_entries = count_active_hf_blocks();
 		if (total_entries > 0)
 		{
 			auto *dst = static_cast<ActiveBlockEntry *>(device->map_host_buffer(*uma_active_blocks[uma_slot], MEMORY_ACCESS_WRITE_BIT));
 			if (!dst)
 				return false;
-			uint32_t entry_offset = 0;
-			for (int l = 0; l < DecompositionLevels - 1; l++)
-			{
-				for (int c = 0; c < NumComponents; c++)
-				{
-					active_block_offset[c][l] = entry_offset;
-					const uint32_t count = active_hf_blocks[c][l];
-					if (count > 0)
-					{
-						memcpy(dst + entry_offset, active_block_list[c][l].data(), count * sizeof(ActiveBlockEntry));
-						entry_offset += count;
-					}
-				}
-			}
+			pack_active_blocks(dst);
 			device->unmap_host_buffer(*uma_active_blocks[uma_slot], MEMORY_ACCESS_WRITE_BIT,
 			                          0, VkDeviceSize(total_entries) * sizeof(ActiveBlockEntry));
 		}
@@ -694,10 +694,15 @@ void Decoder::Impl::init_block_meta()
 
 	BufferCreateInfo info;
 	info.size = block_count_32x32 * sizeof(uint32_t);
+	info.domain = use_uma_upload ? uma_domain : BufferDomain::Device;
+	info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+	             (use_uma_upload ? 0 : VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+
+	BufferCreateInfo ab_info = info;
+	ab_info.size = std::max<VkDeviceSize>(64, VkDeviceSize(block_count_32x32) * sizeof(ActiveBlockEntry));
+
 	if (use_uma_upload)
 	{
-		info.domain = uma_domain;
-		info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
 		for (uint32_t i = 0; i < kUmaRingSlots; i++)
 		{
 			uma_dequant_offset[i] = device->create_buffer(info);
@@ -706,10 +711,6 @@ void Decoder::Impl::init_block_meta()
 		}
 		if (packed_2x2_wavelets)
 		{
-			BufferCreateInfo ab_info;
-			ab_info.size = std::max<VkDeviceSize>(64, VkDeviceSize(block_count_32x32) * 2 * sizeof(uint32_t));
-			ab_info.domain = uma_domain;
-			ab_info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
 			for (uint32_t i = 0; i < kUmaRingSlots; i++)
 			{
 				uma_active_blocks[i] = device->create_buffer(ab_info);
@@ -721,16 +722,10 @@ void Decoder::Impl::init_block_meta()
 	}
 	else
 	{
-		info.domain = BufferDomain::Device;
-		info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
 		dequant_offset_buffer = device->create_buffer(info);
 		device->set_name(*dequant_offset_buffer, "meta-buffer");
 		if (packed_2x2_wavelets)
 		{
-			BufferCreateInfo ab_info;
-			ab_info.size = std::max<VkDeviceSize>(64, VkDeviceSize(block_count_32x32) * 2 * sizeof(uint32_t));
-			ab_info.domain = BufferDomain::Device;
-			ab_info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
 			active_blocks_buffer = device->create_buffer(ab_info);
 			if (active_blocks_buffer)
 				device->set_name(*active_blocks_buffer, "active-blocks");
@@ -1293,7 +1288,7 @@ bool Decoder::Impl::idwt(CommandBuffer &cmd, const ViewBuffers &views)
 	if (packed_2x2_wavelets)
 	{
 		const auto prewarm_one = [&](Program *prog, bool final_out, float rscale,
-		                             bool edge_pass, uint32_t band_mask, bool indirect_list,
+		                             bool edge_pass, bool ll_only, bool indirect_list,
 		                             bool mask_check, bool dynamic_ll) {
 			if (!prog)
 				return;
@@ -1306,7 +1301,7 @@ bool Decoder::Impl::idwt(CommandBuffer &cmd, const ViewBuffers &views)
 				cmd.set_specialization_constant(1, rscale);
 			}
 			cmd.set_specialization_constant(2, edge_pass);
-			cmd.set_specialization_constant(3, band_mask);
+			cmd.set_specialization_constant(3, ll_only);
 			cmd.set_specialization_constant(4, indirect_list);
 			cmd.set_specialization_constant(5, mask_check);
 			cmd.set_specialization_constant(6, subgroup_ballot_mask);
@@ -1322,12 +1317,12 @@ bool Decoder::Impl::idwt(CommandBuffer &cmd, const ViewBuffers &views)
 			const float scale = final_out ? views.range_scale : 1.0f;
 			for (int variant = 0; variant < 4; variant++)
 			{
-				const uint32_t bands = variant == 0 ? 0u : 7u;
+				const bool ll_only = variant == 0;
 				const bool mask_check = variant >= 2;
 				const bool dynamic_ll = variant == 3;
 				if (split)
-					prewarm_one(p, final_out, scale, false, bands, false, mask_check, dynamic_ll);
-				prewarm_one(p, final_out, scale, true, bands, split, mask_check, dynamic_ll);
+					prewarm_one(p, final_out, scale, false, ll_only, false, mask_check, dynamic_ll);
+				prewarm_one(p, final_out, scale, true, ll_only, split, mask_check, dynamic_ll);
 			}
 		};
 
@@ -1397,7 +1392,7 @@ bool Decoder::Impl::idwt(CommandBuffer &cmd, const ViewBuffers &views)
 				const bool ll_only = act_hf == 0;
 				const bool mask_check = act_hf > 0 && act_hf < total_hf;
 				const bool dynamic_ll = mask_check && (act_hf * 3u < total_hf);
-				cmd.set_specialization_constant(3, ll_only ? 0u : 7u);
+				cmd.set_specialization_constant(3, ll_only);
 				cmd.set_specialization_constant(5, mask_check);
 				cmd.set_specialization_constant(6, subgroup_ballot_mask);
 				cmd.set_specialization_constant(7, dynamic_ll);
@@ -1614,29 +1609,12 @@ bool Decoder::Impl::decode(CommandBuffer &cmd, const ViewBuffers &views)
 
 			if (packed_2x2_wavelets && active_blocks_buffer)
 			{
-				uint32_t total_entries = 0;
-				for (int l = 0; l < DecompositionLevels - 1; l++)
-					for (int c = 0; c < NumComponents; c++)
-						total_entries += active_hf_blocks[c][l];
-
+				const uint32_t total_entries = count_active_hf_blocks();
 				if (total_entries > 0)
 				{
 					auto *dst = static_cast<ActiveBlockEntry *>(cmd.update_buffer(*active_blocks_buffer, 0,
 					                                                              VkDeviceSize(total_entries) * sizeof(ActiveBlockEntry)));
-					uint32_t entry_offset = 0;
-					for (int l = 0; l < DecompositionLevels - 1; l++)
-					{
-						for (int c = 0; c < NumComponents; c++)
-						{
-							active_block_offset[c][l] = entry_offset;
-							const uint32_t count = active_hf_blocks[c][l];
-							if (count > 0)
-							{
-								memcpy(dst + entry_offset, active_block_list[c][l].data(), count * sizeof(ActiveBlockEntry));
-								entry_offset += count;
-							}
-						}
-					}
+					pack_active_blocks(dst);
 				}
 			}
 
