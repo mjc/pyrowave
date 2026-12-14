@@ -305,6 +305,8 @@ bool Decoder::Impl::dequant(CommandBuffer &cmd)
 		cmd.set_program(shaders.wavelet_dequant[2]);
 	else if (use_readonly_texel_buffer)
 		cmd.set_program(shaders.wavelet_dequant[1]);
+	else if (use_ssbo32_payload)
+		cmd.set_program(shaders.wavelet_dequant[3]);
 	else
 		cmd.set_program(shaders.wavelet_dequant[0]);
 
@@ -1026,7 +1028,8 @@ bool Decoder::init(Vulkan::Device *device, int width, int height, ChromaSubsampl
 	}
 
 	if (!device->get_device_features().vk12_features.storageBuffer8BitAccess &&
-	    !impl->use_readonly_texel_buffer)
+	    !impl->use_readonly_texel_buffer &&
+	    !impl->use_ssbo32_payload)
 	{
 		LOGE("Device doesn't support 8-bit storage or large texel buffers.\n");
 		return false;

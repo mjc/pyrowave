@@ -7,6 +7,7 @@
 #endif
 
 constexpr int WaveletFP16Levels = 2;
+constexpr uint32_t VendorIDApple = 0x106bu;
 
 namespace PyroWave
 {
@@ -242,6 +243,17 @@ void WaveletBuffers::init_block_meta()
 	}
 }
 
+static bool device_prefers_ssbo_payload(const Device &device)
+{
+	auto vendor_id = device.get_gpu_properties().vendorID;
+	auto driver_id = device.get_device_features().driver_id;
+	return vendor_id == VENDOR_ID_AMD ||
+	       vendor_id == VENDOR_ID_INTEL ||
+	       vendor_id == VENDOR_ID_NVIDIA ||
+	       vendor_id == VendorIDApple ||
+	       driver_id == VK_DRIVER_ID_MOLTENVK;
+}
+
 bool WaveletBuffers::init(Device *device_, int width_, int height_, ChromaSubsampling chroma_, bool fragment_path_)
 {
 	device = device_;
@@ -264,19 +276,27 @@ bool WaveletBuffers::init(Device *device_, int width_, int height_, ChromaSubsam
 
 	Vulkan::ResourceLayout layout;
 
-	// If the GPU is sufficiently competent with texel buffers, we can use that as a fallback to 8-bit storage.
-	if (device->get_gpu_properties().limits.maxTexelBufferElements >= 16 * 1024 * 1024)
+	bool has_8bit_ssbo = device->get_device_features().vk12_features.storageBuffer8BitAccess;
+	bool has_large_texel = device->get_gpu_properties().limits.maxTexelBufferElements >= 16 * 1024 * 1024;
+	bool is_samsung = device->get_device_features().driver_id == VK_DRIVER_ID_SAMSUNG_PROPRIETARY;
+
+	if (device_prefers_ssbo_payload(*device))
 	{
-		auto vendor_id = device->get_gpu_properties().vendorID;
-		if (!device->get_device_features().vk12_features.storageBuffer8BitAccess ||
-		    (vendor_id != VENDOR_ID_AMD && vendor_id != VENDOR_ID_INTEL && vendor_id != VENDOR_ID_NVIDIA &&
-		     device->get_device_features().driver_id != VK_DRIVER_ID_SAMSUNG_PROPRIETARY))
-		{
-			use_readonly_texel_buffer = true;
-		}
+		use_ssbo32_payload = !has_8bit_ssbo;
+	}
+	else if (has_8bit_ssbo && is_samsung)
+	{
+		// Samsung Xclipse supports 8-bit SSBO directly.
+	}
+	else if (has_large_texel)
+	{
+		// If the GPU is sufficiently competent with texel buffers, we can use that as a fallback to 8-bit storage.
+		use_readonly_texel_buffer = true;
 	}
 
-	if (use_readonly_texel_buffer)
+	if (use_ssbo32_payload)
+		LOGI("Using 32-bit SSBO instead of 8-bit SSBO.\n");
+	else if (use_readonly_texel_buffer)
 		LOGI("Using texel buffers instead of SSBO.\n");
 
 	shaders = Shaders<>(*device, layout, [this](const char *, const char *env) {
