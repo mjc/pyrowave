@@ -374,6 +374,7 @@ void main()
 
     mat2x4 v;
     int significant_count;
+    uint sig_mask = 0u;
 
     if (bitfieldExtract(ballot, int(linear_block), 1) != 0)
     {
@@ -384,10 +385,11 @@ void main()
         v = decode_payload(control_word, control_word2 & 0xfu,
             shared_plane_byte_offsets[linear_block], block_local_index);
 
-        significant_count = 0;
-        for (int j = 0; j < 2; j++)
-            for (int i = 0; i < 4; i++)
-                significant_count += int(v[j][i] != 0.0);
+        // Bit order matches sign stream order: (i=0..3, j=0..1) -> bit (i*2 + j).
+        uvec4 nz0 = uvec4(notEqual(v[0], vec4(0.0))) << uvec4(0u, 2u, 4u, 6u);
+        uvec4 nz1 = uvec4(notEqual(v[1], vec4(0.0))) << uvec4(1u, 3u, 5u, 7u);
+        sig_mask = nz0.x | nz0.y | nz0.z | nz0.w | nz1.x | nz1.y | nz1.z | nz1.w;
+        significant_count = int(bitCount(sig_mask));
 
         float q = decode_quant(q_code);
         float inv_scale = q * decode_quant_scale(bitfieldExtract(control_word2, QUANT_SCALE_OFFSET - 16, QUANT_SCALE_BITS));
@@ -434,35 +436,42 @@ void main()
         if (gl_SubgroupID != 0)
             sign_offset += shared_sign_scan[gl_SubgroupID - 1];
 
-        // Read out all sign bits we could possibly access per thread.
-        // On AMD at least, this 64-bit load should be vectorizable.
+        uint word_index = sign_offset >> 5u;
+        uint masked_sign_offset = sign_offset & 31u;
+
+        // Read out sign bits; only load the upper word if our bits cross a 32-bit boundary.
 #if STORAGE_MODE == 0 || STORAGE_MODE == 3
-        uint sign_word = payload_data_u32.data[sign_offset / 32 + 0];
-        uint sign_word_upper = payload_data_u32.data[sign_offset / 32 + 1];
+        uint sign_word = payload_data_u32.data[word_index];
 #else
-        uint sign_word = read_payload_u32(int(sign_offset / 32 + 0));
-        uint sign_word_upper = read_payload_u32(int(sign_offset / 32 + 1));
+        uint sign_word = read_payload_u32(int(word_index));
 #endif
 
-        uint masked_sign_offset = sign_offset & 31u;
-        if (masked_sign_offset != 0)
+        if (masked_sign_offset != 0u)
         {
             sign_word >>= masked_sign_offset;
-            sign_word |= sign_word_upper << (32 - masked_sign_offset);
+            if (masked_sign_offset + uint(significant_count) > 32u)
+            {
+#if STORAGE_MODE == 0 || STORAGE_MODE == 3
+                uint sign_word_upper = payload_data_u32.data[word_index + 1u];
+#else
+                uint sign_word_upper = read_payload_u32(int(word_index + 1u));
+#endif
+                sign_word |= sign_word_upper << (32u - masked_sign_offset);
+            }
         }
 
-        int sign_counter = 0;
-
-        // Clock out the sign bits as needed.
+        // Clock out the sign bits via IEEE-754 sign-bit XOR using sig_mask.
         for (int i = 0; i < 4; i++)
         {
-            for (int j = 0; j < 2; j++)
+            if ((sig_mask & (1u << (i * 2))) != 0u)
             {
-                if (v[j][i] != 0.0)
-                {
-                    v[j][i] *= 1.0 - 2.0 * float(bitfieldExtract(sign_word, sign_counter, 1));
-                    sign_counter++;
-                }
+                v[0][i] = uintBitsToFloat(floatBitsToUint(v[0][i]) ^ ((sign_word & 1u) << 31u));
+                sign_word >>= 1u;
+            }
+            if ((sig_mask & (1u << (i * 2 + 1))) != 0u)
+            {
+                v[1][i] = uintBitsToFloat(floatBitsToUint(v[1][i]) ^ ((sign_word & 1u) << 31u));
+                sign_word >>= 1u;
             }
         }
     }
