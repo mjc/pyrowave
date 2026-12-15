@@ -28,15 +28,15 @@ struct QuantStats
     uint16_t payload_cost;
 };
 
-struct BlockStats
+struct BlockMeta
 {
-    uint num_planes;
-    QuantStats errors[15];
+    uint code_word;
+    uint offset;
 };
 
 layout(set = 0, binding = 1) readonly buffer SSBOBlockStats
 {
-    BlockStats stats[];
+    QuantStats errors[];
 } block_stats;
 
 layout(set = 0, binding = 2) writeonly buffer RDOBlockBuckets
@@ -48,6 +48,11 @@ layout(set = 0, binding = 3) writeonly buffer RDOBlockSavings
 {
     uint data[];
 } rdo_block_savings;
+
+layout(set = 0, binding = 4) readonly buffer SSBOMeta
+{
+    BlockMeta meta[];
+} block_meta;
 
 struct AnalyzeBandInfo
 {
@@ -67,6 +72,7 @@ layout(push_constant) uniform Registers
     uint dispatch_x;
     uint num_blocks_aligned;
     uint block_index_shamt;
+    uint block_count_8x8;
 } registers;
 
 shared uint shared_rate_cost[16];
@@ -212,7 +218,7 @@ void main()
     // Only lanes 0..15 need to fetch num_planes once if we share, or fetch per thread;
     // compute workgroup-wide max_planes to skip all trailing q > max_planes!
     if (block8x8_in_range)
-        num_active_planes = block_stats.stats[block_index_8x8].num_planes;
+        num_active_planes = block_meta.meta[block_index_8x8].code_word >> 24u;
 
     uint max_planes = num_active_planes;
     if (gl_SubgroupSize == 16)
@@ -239,7 +245,7 @@ void main()
     // Preload terminal distortion once for blocks that finish before max_planes.
     float terminal_dist = 0.0;
     if (block8x8_in_range && num_active_planes > 0u)
-        terminal_dist = float(block_stats.stats[block_index_8x8].errors[num_active_planes].square_error);
+        terminal_dist = float(block_stats.errors[num_active_planes * registers.block_count_8x8 + uint(block_index_8x8)].square_error);
 
     uint bit_index = index >> 4;
 
@@ -252,7 +258,7 @@ void main()
         {
             if (i < num_active_planes)
             {
-                QuantStats stats = block_stats.stats[block_index_8x8].errors[i];
+                QuantStats stats = block_stats.errors[i * registers.block_count_8x8 + uint(block_index_8x8)];
                 dist = float(stats.square_error);
                 cost = uint(stats.payload_cost);
             }

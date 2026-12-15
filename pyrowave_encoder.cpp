@@ -39,6 +39,7 @@ struct QuantizerPushData
 	int32_t block_offset;
 	int32_t block_stride;
 	float rdo_distortion_scale;
+	uint32_t block_count_8x8;
 };
 
 struct DWTQuantPushData
@@ -52,6 +53,7 @@ struct DWTQuantPushData
 	ivec2 level_resolution;
 	ivec2 resolution_8x8_blocks;
 	int32_t block_stride;
+	uint32_t block_count_8x8;
 };
 
 static constexpr uint32_t MaxDispatchBands = 48;
@@ -76,6 +78,7 @@ struct BlockPackingPushData
 	uint32_t total_wgs;
 	uint32_t dispatch_x;
 	uint32_t sequence_count;
+	uint32_t block_count_8x8;
 };
 
 struct AnalyzeRateControlPushData
@@ -85,6 +88,7 @@ struct AnalyzeRateControlPushData
 	uint32_t dispatch_x;
 	uint32_t num_blocks_aligned;
 	uint32_t block_index_shamt;
+	uint32_t block_count_8x8;
 };
 
 struct Encoder::Impl final : public WaveletBuffers
@@ -208,7 +212,7 @@ void Encoder::Impl::init_block_meta()
 	info.domain = BufferDomain::Device;
 	info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
 
-	info.size = block_count_8x8 * sizeof(BlockStats);
+	info.size = 15u * size_t(block_count_8x8) * sizeof(QuantStats);
 	block_stat_buffer = device->create_buffer(info);
 	device->set_name(*block_stat_buffer, "block-stat-buffer");
 
@@ -337,6 +341,7 @@ bool Encoder::Impl::block_packing(CommandBuffer &cmd, const BitstreamBuffers &bu
 	packing_push.total_wgs = total_packing_wgs;
 	packing_push.dispatch_x = dispatch_x;
 	packing_push.sequence_count = sequence_count;
+	packing_push.block_count_8x8 = uint32_t(block_count_8x8);
 	cmd.push_constants(&packing_push, 0, sizeof(packing_push));
 	cmd.dispatch(dispatch_x, dispatch_y, 1);
 
@@ -429,6 +434,7 @@ bool Encoder::Impl::analyze_rdo(CommandBuffer &cmd)
 	cmd.set_storage_buffer(0, 1, *block_stat_buffer);
 	cmd.set_storage_buffer(0, 2, *rdo_block_buckets);
 	cmd.set_storage_buffer(0, 3, *rdo_block_savings);
+	cmd.set_storage_buffer(0, 4, *meta_buffer);
 
 	if (device->supports_subgroup_size_log2(true, 4, 6))
 	{
@@ -449,6 +455,7 @@ bool Encoder::Impl::analyze_rdo(CommandBuffer &cmd)
 	push.dispatch_x = dispatch_x;
 	push.num_blocks_aligned = compute_block_count_per_subdivision(block_count_32x32) * BlockSpaceSubdivision;
 	push.block_index_shamt = Util::floor_log2(compute_block_count_per_subdivision(block_count_32x32));
+	push.block_count_8x8 = uint32_t(block_count_8x8);
 	cmd.push_constants(&push, 0, sizeof(push));
 	cmd.dispatch(dispatch_x, dispatch_y, 1);
 
@@ -518,6 +525,7 @@ bool Encoder::Impl::quant(CommandBuffer &cmd, float quant_scale)
 
 				push.block_offset = block_meta[component][level][band].block_offset_8x8;
 				push.block_stride = block_meta[component][level][band].block_stride_8x8;
+				push.block_count_8x8 = uint32_t(block_count_8x8);
 
 				cmd.push_constants(&push, 0, sizeof(push));
 
@@ -689,6 +697,7 @@ bool Encoder::Impl::dwt_quant(CommandBuffer &cmd, const ViewBuffers &views, floa
 			push.level_resolution = ivec2(int(level_width), int(level_height));
 			push.resolution_8x8_blocks = ivec2(int((level_width + 7) / 8), int((level_height + 7) / 8));
 			push.block_stride = block_meta[c][output_level][1].block_stride_8x8;
+			push.block_count_8x8 = uint32_t(block_count_8x8);
 
 			for (int band = (is_coarsest ? 0 : 1); band < 4; band++)
 			{
@@ -790,7 +799,7 @@ bool Encoder::Impl::dwt_quant_rgb(CommandBuffer &cmd, const RGBInput &rgb, float
 		int32_t block_stride;
 		float dither_strength;
 		float range_scale;
-		int32_t pad;
+		uint32_t block_count_8x8;
 	};
 
 	uint32_t flags = 0;
@@ -949,6 +958,7 @@ bool Encoder::Impl::dwt_quant_rgb(CommandBuffer &cmd, const RGBInput &rgb, float
 	ubo->block_stride = block_meta[0][0][1].block_stride_8x8;
 	ubo->dither_strength = dither_strength;
 	ubo->range_scale = rgb.range_scale;
+	ubo->block_count_8x8 = uint32_t(block_count_8x8);
 
 	const int fused_components = fuse_chroma_444 ? NumComponents : 1;
 	for (int c = 0; c < fused_components; c++)
@@ -1003,6 +1013,7 @@ bool Encoder::Impl::dwt_quant_rgb(CommandBuffer &cmd, const RGBInput &rgb, float
 			push.level_resolution = ivec2(int(level_width), int(level_height));
 			push.resolution_8x8_blocks = ivec2(int((level_width + 7) / 8), int((level_height + 7) / 8));
 			push.block_stride = block_meta[c][output_level][1].block_stride_8x8;
+			push.block_count_8x8 = uint32_t(block_count_8x8);
 
 			for (int band = (is_coarsest ? 0 : 1); band < 4; band++)
 			{
