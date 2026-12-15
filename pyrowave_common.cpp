@@ -138,7 +138,7 @@ void WaveletBuffers::allocate_images()
 	info.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT |
 	             VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
 	info.initial_layout = VK_IMAGE_LAYOUT_UNDEFINED;
-	info.layers = NumFrequencyBandsPerLevel * NumComponents;
+	info.layers = ll_only_wavelets ? NumComponents : (NumFrequencyBandsPerLevel * NumComponents);
 	info.layout = ImageLayout::General;
 	info.levels = Configuration::get().get_precision() != 1 ? DecompositionLevels : WaveletFP16Levels;
 
@@ -175,15 +175,25 @@ void WaveletBuffers::allocate_images()
 
 		for (int component = 0; component < NumComponents; component++)
 		{
-			view_info.base_layer = 4 * component;
+			if (ll_only_wavelets)
+			{
+				view_info.base_layer = component;
+				view_info.view_type = VK_IMAGE_VIEW_TYPE_2D;
+				view_info.layers = 1;
+				component_ll_views[component][level] = device->create_image_view(view_info);
+			}
+			else
+			{
+				view_info.base_layer = 4 * component;
 
-			view_info.view_type = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
-			view_info.layers = 4;
-			component_layer_views[component][level] = device->create_image_view(view_info);
+				view_info.view_type = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
+				view_info.layers = 4;
+				component_layer_views[component][level] = device->create_image_view(view_info);
 
-			view_info.view_type = VK_IMAGE_VIEW_TYPE_2D;
-			view_info.layers = 1;
-			component_ll_views[component][level] = device->create_image_view(view_info);
+				view_info.view_type = VK_IMAGE_VIEW_TYPE_2D;
+				view_info.layers = 1;
+				component_ll_views[component][level] = device->create_image_view(view_info);
+			}
 		}
 	}
 }
@@ -242,13 +252,15 @@ void WaveletBuffers::init_block_meta()
 	}
 }
 
-bool WaveletBuffers::init(Device *device_, int width_, int height_, ChromaSubsampling chroma_, bool fragment_path_)
+bool WaveletBuffers::init(Device *device_, int width_, int height_, ChromaSubsampling chroma_, bool fragment_path_,
+                          bool ll_only_wavelets_)
 {
 	device = device_;
 	width = width_;
 	height = height_;
 	chroma = chroma_;
 	fragment_path = fragment_path_;
+	ll_only_wavelets = ll_only_wavelets_ && !fragment_path_;
 
 	aligned_width = align(width, Alignment);
 	aligned_height = align(height, Alignment);
