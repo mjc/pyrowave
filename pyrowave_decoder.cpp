@@ -89,13 +89,12 @@ struct Decoder::Impl final : public WaveletBuffers
 	bool is_clean = false;
 
 	bool push_packet(const void *data, size_t size);
+	bool push_spans(const Decoder::PacketSpan *spans, size_t num_spans);
 	bool decode(CommandBuffer &cmd, const ViewBuffers &views);
 	bool decode_is_ready(bool allow_partial_frame) const;
 	bool decode_is_ready(bool allow_partial_frame, int pristine_bands, float received_ratio,
 	                     const uint32_t *active_block_mask, size_t word_count) const;
 	bool has_pristine_bands(int bands, const uint32_t *active_block_mask, size_t word_count) const;
-
-	bool decode_packet(const BitstreamHeader *header);
 
 	bool dequant(CommandBuffer &cmd);
 	bool idwt(CommandBuffer &cmd, const ViewBuffers &views);
@@ -468,124 +467,239 @@ bool Decoder::Impl::upload_payload_uma(CommandBuffer &cmd)
 	return true;
 }
 
-bool Decoder::Impl::decode_packet(const BitstreamHeader *header)
-{
-	uint32_t *offset_table = uma_offset_table();
-	auto &offset = offset_table[header->block_index];
-	if (offset != UINT32_MAX)
-		return true;
-
-	if (sizeof(*header) / sizeof(uint32_t) > header->payload_words)
-	{
-		LOGE("payload_words is not large enough.\n");
-		return false;
-	}
-
-	auto *payload_words = reinterpret_cast<const uint32_t *>(header);
-	decoded_blocks++;
-	offset = uint32_t(uma.payload_written_words + payload_data_cpu.size());
-
-	if (uma.payload_ptr &&
-	    !uma.submitted &&
-	    payload_data_cpu.empty() &&
-	    uma.payload_written_words + header->payload_words + 4 <= uma.payload_cap_words)
-	{
-		memcpy(uma.payload_ptr + uma.payload_written_words, payload_words,
-		       header->payload_words * sizeof(uint32_t));
-		uma.payload_written_words += header->payload_words;
-	}
-	else
-	{
-		payload_data_cpu.insert(
-				payload_data_cpu.end(),
-				payload_words,
-				payload_words + header->payload_words);
-	}
-
-	return true;
-}
-
 bool Decoder::Impl::push_packet(const void *data_, size_t size)
 {
-	auto *data = static_cast<const uint8_t *>(data_);
-	while (size >= sizeof(BitstreamHeader))
-	{
-		auto *header = reinterpret_cast<const BitstreamHeader *>(data);
+	if (size == 0)
+		return true;
+	Decoder::PacketSpan span = { data_, size };
+	return push_spans(&span, 1);
+}
 
-		if (header->extended != 0)
+bool Decoder::Impl::push_spans(const Decoder::PacketSpan *spans, size_t num_spans)
+{
+	if (num_spans == 0)
+		return true;
+	if (!spans)
+		return false;
+
+	size_t span_idx = 0;
+	size_t span_off = 0;
+
+	auto advance_empty = [&]() -> bool {
+		while (span_idx < num_spans && span_off == spans[span_idx].size)
 		{
-			auto *seq = reinterpret_cast<const BitstreamSequenceHeader *>(header);
+			span_idx++;
+			span_off = 0;
+		}
+		if (span_idx < num_spans && !spans[span_idx].data)
+			return false;
+		return true;
+	};
 
-			if (sizeof(*header) > size)
-			{
-				LOGE("Parsing sequence header, but only %zu bytes left to parse.\n", size);
+	auto skip_bytes = [&](size_t count) -> bool {
+		while (count > 0)
+		{
+			if (!advance_empty() || span_idx == num_spans)
 				return false;
+			size_t avail = spans[span_idx].size - span_off;
+			size_t take = std::min(avail, count);
+			span_off += take;
+			count -= take;
+		}
+		return true;
+	};
+
+	auto read_bytes = [&](uint8_t *dst, size_t count) -> bool {
+		while (count > 0)
+		{
+			if (!advance_empty() || span_idx == num_spans)
+				return false;
+			size_t avail = spans[span_idx].size - span_off;
+			size_t take = std::min(avail, count);
+			memcpy(dst, static_cast<const uint8_t *>(spans[span_idx].data) + span_off, take);
+			dst += take;
+			span_off += take;
+			count -= take;
+		}
+		return true;
+	};
+
+	const uint32_t max_blocks = uint32_t(block_count_32x32);
+
+	for (;;)
+	{
+		if (!advance_empty())
+			return false;
+		if (span_idx == num_spans)
+			return true;
+
+		// Fast path: bulk-copy contiguous unique blocks directly into mapped UMA memory.
+		if (uma.offset_ptr && uma.payload_ptr && !uma.submitted && payload_data_cpu.empty() && last_seq != UINT32_MAX)
+		{
+			uint32_t *offset_table = uma.offset_ptr;
+			uint32_t *uma_payload = uma.payload_ptr;
+			size_t written = uma.payload_written_words;
+			const size_t cap = uma.payload_cap_words;
+			const uint32_t cur_seq = last_seq;
+			int dec_blocks = decoded_blocks;
+
+			const uint8_t *run_src = nullptr;
+			size_t run_dst_words = 0;
+			size_t run_bytes = 0;
+
+			auto flush_run = [&]() {
+				if (run_bytes != 0)
+				{
+					memcpy(uma_payload + run_dst_words, run_src, run_bytes);
+					run_bytes = 0;
+				}
+			};
+
+			const uint8_t *cur = static_cast<const uint8_t *>(spans[span_idx].data) + span_off;
+			size_t avail = spans[span_idx].size - span_off;
+			bool span_error = false;
+
+			while (avail >= sizeof(BitstreamHeader))
+			{
+				BitstreamHeader header;
+				memcpy(&header, cur, sizeof(header));
+				if (header.extended != 0 || header.sequence != cur_seq)
+					break;
+
+				const uint32_t words = header.payload_words;
+				const size_t packet_size = size_t(words) * sizeof(uint32_t);
+				const uint32_t block_index = header.block_index;
+				if (words < sizeof(header) / sizeof(uint32_t) || packet_size > avail ||
+				    block_index >= max_blocks || written + words + 4 > cap)
+					break;
+
+				uint32_t &offset = offset_table[block_index];
+				if (offset == UINT32_MAX)
+				{
+					dec_blocks++;
+					offset = uint32_t(written);
+					if (run_bytes == 0)
+					{
+						run_src = cur;
+						run_dst_words = written;
+					}
+					run_bytes += packet_size;
+					written += words;
+					if (run_bytes >= 4096)
+						flush_run();
+				}
+				else
+				{
+					flush_run();
+				}
+
+				cur += packet_size;
+				avail -= packet_size;
+				if (avail == 0)
+				{
+					flush_run();
+					span_idx++;
+					span_off = 0;
+					if (!advance_empty())
+					{
+						span_error = true;
+						break;
+					}
+					if (span_idx == num_spans)
+						break;
+					cur = static_cast<const uint8_t *>(spans[span_idx].data) + span_off;
+					avail = spans[span_idx].size - span_off;
+				}
 			}
 
-			if (seq->chroma_resolution != int(chroma))
+			flush_run();
+			if (span_idx < num_spans)
+				span_off = spans[span_idx].size - avail;
+			if (dec_blocks != decoded_blocks)
+				is_clean = false;
+			uma.payload_written_words = written;
+			decoded_blocks = dec_blocks;
+
+			if (span_error)
+				return false;
+			if (span_idx == num_spans)
+				return true;
+		}
+
+		// Handle a single record: extended sequence header, straddling header/payload,
+		// sequence transition, or non-UMA / overflow fallback.
+		uint8_t hdr_bytes[sizeof(BitstreamHeader)];
+		if (!read_bytes(hdr_bytes, sizeof(hdr_bytes)))
+		{
+			LOGE("Did not consume packet completely.\n");
+			return false;
+		}
+
+		BitstreamHeader header;
+		memcpy(&header, hdr_bytes, sizeof(header));
+
+		if (header.extended != 0)
+		{
+			BitstreamSequenceHeader seq;
+			memcpy(&seq, hdr_bytes, sizeof(seq));
+
+			if (seq.chroma_resolution != int(chroma))
 			{
 				LOGE("Chroma resolution mismatch!\n");
 				return false;
 			}
 
-			uint8_t diff = (header->sequence - last_seq) & SequenceCountMask;
+			uint8_t diff = (header.sequence - last_seq) & SequenceCountMask;
 			if (last_seq != UINT32_MAX && diff > (SequenceCountMask / 2))
-			{
 				return true;
-			}
 
 			if (last_seq == UINT32_MAX || diff != 0)
 			{
 				if (last_seq != UINT32_MAX || !is_clean)
 					clear();
-				last_seq = header->sequence;
+				last_seq = header.sequence;
 				is_clean = false;
 			}
 
-			if (seq->code == BITSTREAM_EXTENDED_CODE_START_OF_FRAME)
+			if (seq.code == BITSTREAM_EXTENDED_CODE_START_OF_FRAME)
 			{
-				if (seq->width_minus_1 + 1 != width || seq->height_minus_1 + 1 != height)
+				if (seq.width_minus_1 + 1 != width || seq.height_minus_1 + 1 != height)
 				{
 					LOGE("Dimension mismatch in seq packet, (%d, %d) != (%d, %d)\n",
-					     seq->width_minus_1 + 1, seq->height_minus_1 + 1, width, height);
+					     seq.width_minus_1 + 1, seq.height_minus_1 + 1, width, height);
 					return false;
 				}
 
-				total_blocks_in_sequence = int(seq->total_blocks);
+				total_blocks_in_sequence = int(seq.total_blocks);
 			}
 			else
 			{
-				LOGE("Unrecognized sequence header mode %u.\n", seq->code);
+				LOGE("Unrecognized sequence header mode %u.\n", seq.code);
 				return false;
 			}
-
-			data += sizeof(*header);
-			size -= sizeof(*header);
 
 			continue;
 		}
 
-		size_t packet_size = header->payload_words * sizeof(uint32_t);
-
-		if (packet_size > size)
+		const uint32_t words = header.payload_words;
+		if (words < sizeof(BitstreamHeader) / sizeof(uint32_t))
 		{
-			LOGE("Packet header states %zu bytes, but only %zu bytes left to parse.\n", packet_size, size);
+			LOGE("payload_words is not large enough.\n");
 			return false;
 		}
 
-		bool restart;
+		const size_t body_bytes = (size_t(words) - sizeof(BitstreamHeader) / sizeof(uint32_t)) * sizeof(uint32_t);
 
+		bool restart;
 		if (last_seq == UINT32_MAX)
 		{
 			restart = true;
 		}
 		else
 		{
-			uint8_t diff = (header->sequence - last_seq) & SequenceCountMask;
+			uint8_t diff = (header.sequence - last_seq) & SequenceCountMask;
 			if (diff > (SequenceCountMask / 2))
-			{
 				return true;
-			}
 			restart = diff != 0;
 		}
 
@@ -593,31 +707,62 @@ bool Decoder::Impl::push_packet(const void *data_, size_t size)
 		{
 			if (last_seq != UINT32_MAX || !is_clean)
 				clear();
-			last_seq = header->sequence;
+			last_seq = header.sequence;
 			is_clean = false;
 		}
 
-		if (header->block_index >= uint32_t(block_count_32x32))
+		if (header.block_index >= max_blocks)
 		{
-			LOGE("block_index %u is out of bounds (>= %d).\n", header->block_index, block_count_32x32);
+			LOGE("block_index %u is out of bounds (>= %d).\n", header.block_index, block_count_32x32);
 			return false;
 		}
 
-		if (!decode_packet(header))
-			return false;
-		is_clean = false;
+		uint32_t *offset_table = uma_offset_table();
+		uint32_t &offset = offset_table[header.block_index];
+		if (offset != UINT32_MAX)
+		{
+			if (!skip_bytes(body_bytes))
+			{
+				LOGE("Duplicate packet payload exceeds remaining span bytes.\n");
+				return false;
+			}
+			continue;
+		}
 
-		data += packet_size;
-		size -= packet_size;
+		if (uma.payload_ptr &&
+		    !uma.submitted &&
+		    payload_data_cpu.empty() &&
+		    uma.payload_written_words + words + 4 <= uma.payload_cap_words)
+		{
+			uint8_t *dst = reinterpret_cast<uint8_t *>(uma.payload_ptr + uma.payload_written_words);
+			memcpy(dst, hdr_bytes, sizeof(hdr_bytes));
+			if (body_bytes > 0 && !read_bytes(dst + sizeof(hdr_bytes), body_bytes))
+			{
+				LOGE("Packet payload exceeds remaining span bytes.\n");
+				return false;
+			}
+			decoded_blocks++;
+			offset = uint32_t(uma.payload_written_words);
+			uma.payload_written_words += words;
+			is_clean = false;
+		}
+		else
+		{
+			size_t old_size = payload_data_cpu.size();
+			payload_data_cpu.resize(old_size + words);
+			uint8_t *dst = reinterpret_cast<uint8_t *>(payload_data_cpu.data() + old_size);
+			memcpy(dst, hdr_bytes, sizeof(hdr_bytes));
+			if (body_bytes > 0 && !read_bytes(dst + sizeof(hdr_bytes), body_bytes))
+			{
+				payload_data_cpu.resize(old_size);
+				LOGE("Packet payload exceeds remaining span bytes.\n");
+				return false;
+			}
+			decoded_blocks++;
+			offset = uint32_t(uma.payload_written_words + old_size);
+			is_clean = false;
+		}
 	}
-
-	if (size != 0)
-	{
-		LOGE("Did not consume packet completely.\n");
-		return false;
-	}
-
-	return true;
 }
 
 void Decoder::Impl::init_block_meta()
@@ -1428,6 +1573,11 @@ void Decoder::clear()
 bool Decoder::push_packet(const void *data, size_t size)
 {
 	return impl->push_packet(data, size);
+}
+
+bool Decoder::push_spans(const PacketSpan *spans, size_t num_spans)
+{
+	return impl->push_spans(spans, num_spans);
 }
 
 bool Decoder::decode(Vulkan::CommandBuffer &cmd, const ViewBuffers &views)

@@ -1771,6 +1771,26 @@ pyrowave_decoder_push_packet(pyrowave_decoder decoder, const void *data, size_t 
 	return ret ? PYROWAVE_SUCCESS : PYROWAVE_ERROR_INVALID_ARGUMENT;
 }
 
+pyrowave_result
+pyrowave_decoder_push_spans(pyrowave_decoder decoder,
+                            const pyrowave_packet_span *spans,
+                            size_t num_spans)
+{
+	Util::set_thread_logging_interface(&null_logger);
+	if (!decoder || (num_spans > 0 && !spans))
+		return PYROWAVE_ERROR_INVALID_ARGUMENT;
+
+	static_assert(sizeof(Decoder::PacketSpan) == sizeof(pyrowave_packet_span) &&
+	              offsetof(Decoder::PacketSpan, data) == offsetof(pyrowave_packet_span, data) &&
+	              offsetof(Decoder::PacketSpan, size) == offsetof(pyrowave_packet_span, size),
+	              "PacketSpan layout must match pyrowave_packet_span.");
+
+	bool ret = decoder->decoder.push_spans(
+		reinterpret_cast<const Decoder::PacketSpan *>(spans),
+		num_spans);
+	return ret ? PYROWAVE_SUCCESS : PYROWAVE_ERROR_INVALID_ARGUMENT;
+}
+
 // For error correction purposes, it may be okay to decode a frame which dropped some packets.
 bool pyrowave_decoder_decode_is_ready(pyrowave_decoder decoder, bool allow_partial_frame)
 {
