@@ -169,46 +169,40 @@ mat2x4 decode_payload(uint code_word, uint q_bits, uint offset, uint block_index
 #endif
 
     uint local_control_word = bitfieldExtract(code_word, bit_offset, 2);
-    int decoded_abs[8] = int[8](0, 0, 0, 0, 0, 0, 0, 0);
     int plane_iterations = int(q_bits + local_control_word);
+    // Pack two <=15-bit magnitudes per uint32: even coefficients in [15:0], odd in [31:16].
+    uvec4 acc = uvec4(0u);
 
-    for (int q = plane_iterations - 1; q >= 0; q--)
+    for (int q = 0; q < plane_iterations; q++)
     {
-        for (int b = 0; b < 8; b++)
+        uvec4 lo = (uvec4(payload) >> uvec4(0u, 2u, 4u, 6u)) & 1u;
+        uvec4 hi = (uvec4(payload) >> uvec4(1u, 3u, 5u, 7u)) & 1u;
+        acc = (acc << 1u) | lo | (hi << 16u);
+        if (q + 1 < plane_iterations)
         {
-            int decoded = int(bitfieldExtract(payload, b, 1));
-            decoded_abs[b] = bitfieldInsert(decoded_abs[b], decoded, q, 1);
-        }
 #if STORAGE_MODE == 0
-        byte_offset++;
-        payload = uint(payload_data_u8.data[byte_offset]);
+            byte_offset++;
+            payload = uint(payload_data_u8.data[byte_offset]);
 #elif STORAGE_MODE == 3
-        payload = payload_reader_next(payload_reader);
+            payload = payload_reader_next(payload_reader);
 #else
-        byte_offset++;
-        payload = read_payload_u8(int(byte_offset));
+            byte_offset++;
+            payload = read_payload_u8(int(byte_offset));
 #endif
-    }
-
-    mat2x4 m;
-
-    for (int i = 0; i < 4; i++)
-    {
-        for (int j = 0; j < 2; j++)
-        {
-            float v = float(decoded_abs[i * 2 + j]);
-            if (v != 0.0)
-                v += 0.5;
-            m[j][i] = v;
         }
     }
 
-    return m;
+    vec4 r0 = vec4(acc & 0xffffu);
+    vec4 r1 = vec4(acc >> 16u);
+    r0 += mix(vec4(0.0), vec4(0.5), notEqual(r0, vec4(0.0)));
+    r1 += mix(vec4(0.0), vec4(0.5), notEqual(r1, vec4(0.0)));
+    return mat2x4(r0, r1);
 }
 
 shared uint shared_sign_offset;
 shared uint shared_plane_byte_offsets[16];
 shared uint shared_plane_byte_costs[16];
+shared uint shared_control_words[16];
 shared uint shared_sign_scan[128 / 4];
 
 const int MaxScaleExp = 4;
@@ -306,6 +300,7 @@ void main()
     if (local_index < 16)
     {
         uint control_word = 0;
+        uint control_word2 = 0;
         uint q_bits = 0;
 
         if (bitfieldExtract(ballot, int(local_index), 1) != 0)
@@ -313,12 +308,15 @@ void main()
             uint local_code_offset = bitCount(bitfieldExtract(ballot, 0, int(local_index)));
 #if STORAGE_MODE == 0
             control_word = uint(payload_data_u16.data[offset_u32 * 2 + 4 + local_code_offset]);
-            q_bits = uint(payload_data_u8.data[offset_u32 * 4 + 8 + bitCount(ballot) * 2 + local_code_offset]) & 0xfu;
+            control_word2 = uint(payload_data_u8.data[offset_u32 * 4 + 8 + bitCount(ballot) * 2 + local_code_offset]);
 #else
             control_word = read_payload_u16(int(offset_u32 * 2 + 4 + local_code_offset));
-            q_bits = read_payload_u8(int(offset_u32 * 4 + 8 + bitCount(ballot) * 2 + local_code_offset)) & 0xfu;
+            control_word2 = read_payload_u8(int(offset_u32 * 4 + 8 + bitCount(ballot) * 2 + local_code_offset));
 #endif
+            q_bits = control_word2 & 0xfu;
         }
+
+        shared_control_words[local_index] = control_word | (control_word2 << 16u);
 
         uint lsbs = control_word & 0x5555u;
         uint msbs = control_word & 0xaaaau;
@@ -356,26 +354,22 @@ void main()
 
     mat2x4 v;
     int significant_count;
+    uint sig_mask = 0u;
 
     if (bitfieldExtract(ballot, int(linear_block), 1) != 0)
     {
-        uint local_code_offset = bitCount(bitfieldExtract(ballot, 0, int(linear_block)));
-
-#if STORAGE_MODE == 0
-        uint control_word = uint(payload_data_u16.data[offset_u32 * 2 + 4 + local_code_offset]);
-        uint control_word2 = uint(payload_data_u8.data[offset_u32 * 4 + 8 + bitCount(ballot) * 2 + local_code_offset]);
-#else
-        uint control_word = read_payload_u16(int(offset_u32 * 2 + 4 + local_code_offset));
-        uint control_word2 = read_payload_u8(int(offset_u32 * 4 + 8 + bitCount(ballot) * 2 + local_code_offset));
-#endif
+        uint packed_cw = shared_control_words[linear_block];
+        uint control_word = packed_cw & 0xffffu;
+        uint control_word2 = packed_cw >> 16u;
 
         v = decode_payload(control_word, control_word2 & 0xfu,
             shared_plane_byte_offsets[linear_block], block_local_index);
 
-        significant_count = 0;
-        for (int j = 0; j < 2; j++)
-            for (int i = 0; i < 4; i++)
-                significant_count += int(v[j][i] != 0.0);
+        // Bit order matches sign stream order: (i=0..3, j=0..1) -> bit (i*2 + j).
+        uvec4 nz0 = uvec4(notEqual(v[0], vec4(0.0))) << uvec4(0u, 2u, 4u, 6u);
+        uvec4 nz1 = uvec4(notEqual(v[1], vec4(0.0))) << uvec4(1u, 3u, 5u, 7u);
+        sig_mask = nz0.x | nz0.y | nz0.z | nz0.w | nz1.x | nz1.y | nz1.z | nz1.w;
+        significant_count = int(bitCount(sig_mask));
 
         float q = decode_quant(q_code);
         float inv_scale = q * decode_quant_scale(bitfieldExtract(control_word2, QUANT_SCALE_OFFSET - 16, QUANT_SCALE_BITS));
@@ -415,39 +409,49 @@ void main()
         scan_subgroups_fallback(local_index);
     }
 
-    // Compute where we need to start reading sign bits from.
-    uint sign_offset = shared_sign_offset + significant_scan - significant_count;
-    if (gl_SubgroupID != 0)
-        sign_offset += shared_sign_scan[gl_SubgroupID - 1];
+    if (significant_count != 0)
+    {
+        // Compute where we need to start reading sign bits from.
+        uint sign_offset = shared_sign_offset + significant_scan - significant_count;
+        if (gl_SubgroupID != 0)
+            sign_offset += shared_sign_scan[gl_SubgroupID - 1];
 
-    // Read out all sign bits we could possibly access per thread.
-    // On AMD at least, this 64-bit load should be vectorizable.
+        uint word_index = sign_offset >> 5u;
+        uint masked_sign_offset = sign_offset & 31u;
+
+        // Read out sign bits; only load the upper word if our bits cross a 32-bit boundary.
 #if STORAGE_MODE == 0 || STORAGE_MODE == 3
-    uint sign_word = payload_data_u32.data[sign_offset / 32 + 0];
-    uint sign_word_upper = payload_data_u32.data[sign_offset / 32 + 1];
+        uint sign_word = payload_data_u32.data[word_index];
 #else
-    uint sign_word = read_payload_u32(int(sign_offset / 32 + 0));
-    uint sign_word_upper = read_payload_u32(int(sign_offset / 32 + 1));
+        uint sign_word = read_payload_u32(int(word_index));
 #endif
 
-    uint masked_sign_offset = sign_offset & 31u;
-    if (masked_sign_offset != 0)
-    {
-        sign_word >>= masked_sign_offset;
-        sign_word |= sign_word_upper << (32 - masked_sign_offset);
-    }
-
-    int sign_counter = 0;
-
-    // Clock out the sign bits as needed.
-    for (int i = 0; i < 4; i++)
-    {
-        for (int j = 0; j < 2; j++)
+        if (masked_sign_offset != 0u)
         {
-            if (v[j][i] != 0.0)
+            sign_word >>= masked_sign_offset;
+            if (masked_sign_offset + uint(significant_count) > 32u)
             {
-                v[j][i] *= 1.0 - 2.0 * float(bitfieldExtract(sign_word, sign_counter, 1));
-                sign_counter++;
+#if STORAGE_MODE == 0 || STORAGE_MODE == 3
+                uint sign_word_upper = payload_data_u32.data[word_index + 1u];
+#else
+                uint sign_word_upper = read_payload_u32(int(word_index + 1u));
+#endif
+                sign_word |= sign_word_upper << (32u - masked_sign_offset);
+            }
+        }
+
+        // Clock out the sign bits via IEEE-754 sign-bit XOR using sig_mask.
+        for (int i = 0; i < 4; i++)
+        {
+            if ((sig_mask & (1u << (i * 2))) != 0u)
+            {
+                v[0][i] = uintBitsToFloat(floatBitsToUint(v[0][i]) ^ ((sign_word & 1u) << 31u));
+                sign_word >>= 1u;
+            }
+            if ((sig_mask & (1u << (i * 2 + 1))) != 0u)
+            {
+                v[1][i] = uintBitsToFloat(floatBitsToUint(v[1][i]) ^ ((sign_word & 1u) << 31u));
+                sign_word >>= 1u;
             }
         }
     }
