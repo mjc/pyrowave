@@ -642,12 +642,27 @@ pyrowave_decoder_create(const pyrowave_decoder_create_info *info, pyrowave_decod
 // Throws away all queued packets.
 PYROWAVE_PUBLIC_API void pyrowave_decoder_clear(pyrowave_decoder decoder);
 
+typedef struct pyrowave_packet_span
+{
+	const void *data;
+	size_t size;
+} pyrowave_packet_span;
+
 // A frame is potentially split into multiple packets.
 // If a packet is pushed for a frame that is deemed to arrive earlier, it is dropped.
 // A packet that is pushed for a frame with a higher frame sequence will clear out the old queued frame and start a new frame.
 // Packets are pushed into the decoder until decode_is_ready says it's ready.
 PYROWAVE_PUBLIC_API pyrowave_result
 pyrowave_decoder_push_packet(pyrowave_decoder decoder, const void *data, size_t size);
+
+// Push a contiguous sequence of packet spans (e.g. UDP payloads) in a single call.
+// Records and headers may straddle span boundaries. When skip_padding_records is true,
+// padding records prefixed with 0xFFFFFFFF followed by a uint32_t word count (8 + 4*words bytes) are skipped.
+PYROWAVE_PUBLIC_API pyrowave_result
+pyrowave_decoder_push_spans(pyrowave_decoder decoder,
+                            const pyrowave_packet_span *spans,
+                            size_t num_spans,
+                            bool skip_padding_records);
 
 // For error correction purposes, it may be okay to decode a frame which dropped some packets.
 PYROWAVE_PUBLIC_API bool

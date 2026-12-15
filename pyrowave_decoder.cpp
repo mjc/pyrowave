@@ -68,9 +68,11 @@ struct Decoder::Impl final : public WaveletBuffers
 		int active_slot = -1;
 		std::vector<UMASlot> slots;
 		BufferHandle buffer;
+		VkDeviceSize ssbo_align = 64;
 		VkDeviceSize offset_size = 0;
 		VkDeviceSize active_blocks_offset = 0;
 		VkDeviceSize active_blocks_size = 0;
+		VkDeviceSize trailing_reserve = 0;
 		VkDeviceSize payload_offset = 0;
 		VkDeviceSize submitted_bytes = 0;
 		VkDeviceSize payload_initial_bytes = 0;
@@ -91,13 +93,9 @@ struct Decoder::Impl final : public WaveletBuffers
 
 	std::vector<uint32_t> dequant_offset_buffer_cpu;
 	std::vector<uint32_t> payload_data_cpu;
-	// Per-block lookup packed with coord + (level << 4) | (component << 2) | band in one cache line.
-	struct BlockLookup
-	{
-		uint32_t coord;
-		uint8_t clb;
-	};
-	std::vector<BlockLookup> block_lookup;
+	// Per-block lookup packed into 4 bytes:
+	// [11:0] bx, [23:12] by, [25:24] band, [27:26] component, [30:28] level.
+	std::vector<uint32_t> block_lookup;
 	std::vector<ActiveBlockEntry> active_block_list[NumComponents][DecompositionLevels];
 	uint32_t active_block_offset[NumComponents][DecompositionLevels] = {};
 	uint32_t active_hf_blocks[NumComponents][DecompositionLevels] = {};
@@ -111,6 +109,7 @@ struct Decoder::Impl final : public WaveletBuffers
 	bool decoded_frame_for_current_sequence = false;
 
 	bool push_packet(const void *data, size_t size);
+	bool push_spans(const Decoder::PacketSpan *spans, size_t num_spans, bool skip_padding_records);
 	bool decode(CommandBuffer &cmd, const ViewBuffers &views);
 	bool decode_is_ready(bool allow_partial_frame) const;
 	bool decode_is_ready(bool allow_partial_frame, int pristine_bands, float received_ratio,
@@ -258,19 +257,30 @@ void Decoder::Impl::init_uma_upload()
 		return;
 
 	const auto &limits = device->get_gpu_properties().limits;
-	VkDeviceSize ssbo_align = std::max<VkDeviceSize>(
+	uma.ssbo_align = std::max<VkDeviceSize>(
 		64, std::max(limits.minStorageBufferOffsetAlignment, limits.nonCoherentAtomSize));
 	uma.offset_size = VkDeviceSize(block_count_32x32) * sizeof(uint32_t);
-	uma.active_blocks_offset = align_up_size(uma.offset_size, ssbo_align);
+	uma.payload_offset = align_up_size(uma.offset_size, uma.ssbo_align);
 	uma.active_blocks_size = packed_2x2_wavelets
 		? std::max<VkDeviceSize>(64, VkDeviceSize(block_count_32x32) * sizeof(ActiveBlockEntry))
 		: 0;
-	uma.payload_offset = packed_2x2_wavelets
-		? align_up_size(uma.active_blocks_offset + uma.active_blocks_size, ssbo_align)
-		: uma.active_blocks_offset;
+	uma.trailing_reserve = packed_2x2_wavelets ? (uma.ssbo_align + uma.active_blocks_size) : 0;
 	uma.payload_initial_bytes = std::max<VkDeviceSize>(
 		256 * 1024, VkDeviceSize(aligned_width) * VkDeviceSize(aligned_height) / 2);
 	uma.slots.resize(std::max(1u, device->get_num_frame_contexts()) + 1);
+	for (auto &slot : uma.slots)
+	{
+		slot.buffer = create_uma_slot_buffer(uma.payload_initial_bytes);
+		if (slot.buffer)
+		{
+			// Fault pages upfront so early stream frames avoid first-touch allocation stalls.
+			if (auto *p = device->map_host_buffer(*slot.buffer, MEMORY_ACCESS_WRITE_BIT))
+			{
+				memset(p, 0, size_t(slot.buffer->get_create_info().size));
+				device->unmap_host_buffer(*slot.buffer, 0);
+			}
+		}
+	}
 	dequant_offset_buffer.reset();
 	payload_data.reset();
 	if (packed_2x2_wavelets)
@@ -293,7 +303,7 @@ BufferHandle Decoder::Impl::create_uma_buffer(VkDeviceSize size, VkBufferUsageFl
 BufferHandle Decoder::Impl::create_uma_slot_buffer(VkDeviceSize payload_bytes)
 {
 	return create_uma_buffer(
-		uma.payload_offset + payload_bytes,
+		uma.payload_offset + payload_bytes + uma.trailing_reserve,
 		VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
 		"decoder-uma-slot");
 }
@@ -363,7 +373,11 @@ void Decoder::Impl::begin_uma_write()
 	{
 		uma.offset_ptr = reinterpret_cast<uint32_t *>(uma.base_ptr);
 		uma.payload_ptr = reinterpret_cast<uint32_t *>(uma.base_ptr + uma.payload_offset);
-		uma.payload_cap_words = size_t((uma.buffer->get_create_info().size - uma.payload_offset) / sizeof(uint32_t));
+		VkDeviceSize buf_size = uma.buffer->get_create_info().size;
+		VkDeviceSize usable = buf_size > (uma.payload_offset + uma.trailing_reserve)
+			? (buf_size - uma.payload_offset - uma.trailing_reserve)
+			: 0;
+		uma.payload_cap_words = size_t(usable / sizeof(uint32_t));
 	}
 	else
 	{
@@ -397,6 +411,8 @@ bool Decoder::Impl::upload_payload_uma(CommandBuffer &cmd)
 	advance_uma_frame_epoch();
 
 	VkDeviceSize tail_size = payload_data_cpu.size() * sizeof(uint32_t);
+	uint32_t total_entries = packed_2x2_wavelets ? count_active_hf_blocks() : 0u;
+	VkDeviceSize ab_bytes = VkDeviceSize(total_entries) * sizeof(ActiveBlockEntry);
 
 	if (uma.submitted)
 	{
@@ -417,14 +433,14 @@ bool Decoder::Impl::upload_payload_uma(CommandBuffer &cmd)
 		if (!dst_buf)
 			return false;
 
-		auto *dst = static_cast<uint8_t *>(device->map_host_buffer(*dst_buf, MEMORY_ACCESS_WRITE_BIT));
-		if (!dst)
-			return false;
 		if (uma.offset_size > 0)
+		{
+			auto *dst = static_cast<uint8_t *>(device->map_host_buffer(*dst_buf, MEMORY_ACCESS_WRITE_BIT));
+			if (!dst)
+				return false;
 			memcpy(dst, dequant_offset_buffer_cpu.data(), size_t(uma.offset_size));
-		if (packed_2x2_wavelets && count_active_hf_blocks() > 0)
-			pack_active_blocks(reinterpret_cast<ActiveBlockEntry *>(dst + uma.active_blocks_offset));
-		device->unmap_host_buffer(*dst_buf, MEMORY_ACCESS_WRITE_BIT, 0, uma.payload_offset);
+			device->unmap_host_buffer(*dst_buf, MEMORY_ACCESS_WRITE_BIT, 0, uma.payload_offset);
+		}
 
 		if (prev_bytes > 0 && uma.buffer)
 			cmd.copy_buffer(*dst_buf, uma.payload_offset, *uma.buffer, uma.payload_offset, prev_bytes);
@@ -432,6 +448,15 @@ bool Decoder::Impl::upload_payload_uma(CommandBuffer &cmd)
 			memcpy(cmd.update_buffer(*dst_buf, uma.payload_offset + prev_bytes, tail_size),
 			       payload_data_cpu.data(), size_t(tail_size));
 		memset(cmd.update_buffer(*dst_buf, uma.payload_offset + total_size, 16), 0, 16);
+
+		VkDeviceSize ab_offset = align_up_size(uma.payload_offset + total_padded, uma.ssbo_align);
+		uma.active_blocks_offset = ab_offset;
+		if (total_entries > 0)
+		{
+			auto *ab_dst = static_cast<ActiveBlockEntry *>(cmd.update_buffer(*dst_buf, ab_offset, ab_bytes));
+			pack_active_blocks(ab_dst);
+		}
+
 		cmd.barrier(VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
 		            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
 
@@ -445,9 +470,13 @@ bool Decoder::Impl::upload_payload_uma(CommandBuffer &cmd)
 	VkDeviceSize direct_size = uma.payload_written_words * sizeof(uint32_t);
 	VkDeviceSize required_size = direct_size + tail_size;
 	VkDeviceSize required_size_padded = required_size + 16;
-	VkDeviceSize flush_end = uma.payload_offset + required_size_padded;
+	VkDeviceSize payload_end = uma.payload_offset + required_size_padded;
+	VkDeviceSize ab_offset = align_up_size(payload_end, uma.ssbo_align);
+	VkDeviceSize flush_end = total_entries > 0 ? (ab_offset + ab_bytes) : payload_end;
+	VkDeviceSize required_buf_size = payload_end + uma.trailing_reserve;
+	uma.active_blocks_offset = ab_offset;
 
-	if (!uma.buffer || flush_end > uma.buffer->get_create_info().size)
+	if (!uma.buffer || required_buf_size > uma.buffer->get_create_info().size)
 	{
 		auto new_buf = create_uma_slot_buffer(std::max<VkDeviceSize>(64 * 1024, required_size_padded * 2));
 		if (!new_buf)
@@ -460,13 +489,13 @@ bool Decoder::Impl::upload_payload_uma(CommandBuffer &cmd)
 		const uint32_t *src_offsets = uma.offset_ptr ? uma.offset_ptr : dequant_offset_buffer_cpu.data();
 		if (uma.offset_size > 0)
 			memcpy(dst, src_offsets, size_t(uma.offset_size));
-		if (packed_2x2_wavelets && count_active_hf_blocks() > 0)
-			pack_active_blocks(reinterpret_cast<ActiveBlockEntry *>(dst + uma.active_blocks_offset));
 		if (direct_size > 0 && uma.payload_ptr)
 			memcpy(dst + uma.payload_offset, uma.payload_ptr, size_t(direct_size));
 		if (tail_size > 0)
 			memcpy(dst + uma.payload_offset + direct_size, payload_data_cpu.data(), size_t(tail_size));
 		memset(dst + uma.payload_offset + required_size, 0, 16);
+		if (total_entries > 0)
+			pack_active_blocks(reinterpret_cast<ActiveBlockEntry *>(dst + ab_offset));
 		device->unmap_host_buffer(*new_buf, MEMORY_ACCESS_WRITE_BIT, 0, flush_end);
 
 		if (uma.base_ptr && uma.buffer)
@@ -491,11 +520,11 @@ bool Decoder::Impl::upload_payload_uma(CommandBuffer &cmd)
 			if (uma.offset_size > 0)
 				memcpy(dst, dequant_offset_buffer_cpu.data(), size_t(uma.offset_size));
 		}
-		if (packed_2x2_wavelets && count_active_hf_blocks() > 0)
-			pack_active_blocks(reinterpret_cast<ActiveBlockEntry *>(dst + uma.active_blocks_offset));
 		if (tail_size > 0)
 			memcpy(dst + uma.payload_offset + direct_size, payload_data_cpu.data(), size_t(tail_size));
 		memset(dst + uma.payload_offset + required_size, 0, 16);
+		if (total_entries > 0)
+			pack_active_blocks(reinterpret_cast<ActiveBlockEntry *>(dst + ab_offset));
 		device->unmap_host_buffer(*uma.buffer, MEMORY_ACCESS_WRITE_BIT, 0, flush_end);
 		uma.base_ptr = nullptr;
 		uma.offset_ptr = nullptr;
@@ -529,16 +558,15 @@ bool Decoder::Impl::decode_packet(const BitstreamHeader *header)
 	auto *payload_words = reinterpret_cast<const uint32_t *>(header);
 	decoded_blocks++;
 	offset = uint32_t(uma.payload_written_words + payload_data_cpu.size());
-	const auto &lookup = block_lookup[header->block_index];
-	uint8_t clb = lookup.clb;
-	uint8_t comp = (clb >> 2) & 3u;
-	uint8_t lvl = clb >> 4;
-	uint8_t bnd = clb & 3u;
+	const uint32_t lookup = block_lookup[header->block_index];
+	const uint32_t bnd = (lookup >> 24) & 3u;
 	if (bnd != 0)
 	{
+		const uint32_t comp = (lookup >> 26) & 3u;
+		const uint32_t lvl = (lookup >> 28) & 7u;
 		uint32_t idx = active_hf_blocks[comp][lvl]++;
 		if (packed_2x2_wavelets && lvl < DecompositionLevels - 1)
-			active_block_list[comp][lvl][idx] = { lookup.coord, offset };
+			active_block_list[comp][lvl][idx] = { lookup & 0x03ffffffu, offset };
 	}
 
 	if (uma.payload_ptr &&
@@ -571,22 +599,35 @@ bool Decoder::Impl::push_packet(const void *data_, size_t size)
 		uint32_t *uma_payload = uma.payload_ptr;
 		size_t written = uma.payload_written_words;
 		const size_t cap = uma.payload_cap_words;
-		const BlockLookup *lookup_table = block_lookup.data();
+		const uint32_t *lookup_table = block_lookup.data();
 		const uint32_t max_blocks = uint32_t(block_count_32x32);
 		const bool packed = packed_2x2_wavelets;
 		const uint32_t cur_seq = last_seq;
 		int dec_blocks = decoded_blocks;
 
+		const uint8_t *run_src = nullptr;
+		size_t run_dst_words = 0;
+		size_t run_bytes = 0;
+
+		auto flush_run = [&]() {
+			if (run_bytes != 0)
+			{
+				memcpy(uma_payload + run_dst_words, run_src, run_bytes);
+				run_bytes = 0;
+			}
+		};
+
 		while (size >= sizeof(BitstreamHeader))
 		{
-			auto *header = reinterpret_cast<const BitstreamHeader *>(data);
-			if (header->extended != 0 || header->sequence != cur_seq)
+			BitstreamHeader header;
+			memcpy(&header, data, sizeof(header));
+			if (header.extended != 0 || header.sequence != cur_seq)
 				break;
 
-			const uint32_t words = header->payload_words;
+			const uint32_t words = header.payload_words;
 			const size_t packet_size = size_t(words) * sizeof(uint32_t);
-			const uint32_t block_index = header->block_index;
-			if (words < sizeof(*header) / sizeof(uint32_t) || packet_size > size ||
+			const uint32_t block_index = header.block_index;
+			if (words < sizeof(header) / sizeof(uint32_t) || packet_size > size ||
 			    block_index >= max_blocks || written + words + 4 > cap)
 				break;
 
@@ -595,25 +636,34 @@ bool Decoder::Impl::push_packet(const void *data_, size_t size)
 			{
 				dec_blocks++;
 				offset = uint32_t(written);
-				const auto &lookup = lookup_table[block_index];
-				uint8_t clb = lookup.clb;
-				uint8_t bnd = clb & 3u;
+				const uint32_t lookup = lookup_table[block_index];
+				const uint32_t bnd = (lookup >> 24) & 3u;
 				if (bnd != 0)
 				{
-					uint8_t comp = (clb >> 2) & 3u;
-					uint8_t lvl = clb >> 4;
+					const uint32_t comp = (lookup >> 26) & 3u;
+					const uint32_t lvl = (lookup >> 28) & 7u;
 					uint32_t idx = active_hf_blocks[comp][lvl]++;
 					if (packed && lvl < DecompositionLevels - 1)
-						active_block_list[comp][lvl][idx] = { lookup.coord, uint32_t(written) };
+						active_block_list[comp][lvl][idx] = { lookup & 0x03ffffffu, uint32_t(written) };
 				}
-				memcpy(uma_payload + written, header, packet_size);
+				if (run_bytes == 0)
+				{
+					run_src = data;
+					run_dst_words = written;
+				}
+				run_bytes += packet_size;
 				written += words;
+			}
+			else
+			{
+				flush_run();
 			}
 
 			data += packet_size;
 			size -= packet_size;
 		}
 
+		flush_run();
 		uma.payload_written_words = written;
 		decoded_blocks = dec_blocks;
 		if (size == 0)
@@ -727,6 +777,312 @@ bool Decoder::Impl::push_packet(const void *data_, size_t size)
 	return true;
 }
 
+bool Decoder::Impl::push_spans(const Decoder::PacketSpan *spans, size_t num_spans, bool skip_padding_records)
+{
+	if (num_spans == 0)
+		return true;
+	if (!spans)
+		return false;
+
+	size_t span_idx = 0;
+	size_t span_off = 0;
+
+	auto advance_empty = [&]() -> bool {
+		while (span_idx < num_spans && span_off == spans[span_idx].size)
+		{
+			span_idx++;
+			span_off = 0;
+		}
+		if (span_idx < num_spans && !spans[span_idx].data)
+			return false;
+		return true;
+	};
+
+	auto skip_bytes = [&](size_t count) -> bool {
+		while (count > 0)
+		{
+			if (!advance_empty() || span_idx == num_spans)
+				return false;
+			size_t avail = spans[span_idx].size - span_off;
+			size_t take = std::min(avail, count);
+			span_off += take;
+			count -= take;
+		}
+		return true;
+	};
+
+	auto read_bytes = [&](uint8_t *dst, size_t count) -> bool {
+		while (count > 0)
+		{
+			if (!advance_empty() || span_idx == num_spans)
+				return false;
+			size_t avail = spans[span_idx].size - span_off;
+			size_t take = std::min(avail, count);
+			memcpy(dst, static_cast<const uint8_t *>(spans[span_idx].data) + span_off, take);
+			dst += take;
+			span_off += take;
+			count -= take;
+		}
+		return true;
+	};
+
+	const uint32_t *lookup_table = block_lookup.data();
+	const uint32_t max_blocks = uint32_t(block_count_32x32);
+	const bool packed = packed_2x2_wavelets;
+
+	auto record_block_meta = [&](uint32_t block_index, uint32_t &offset, uint32_t word_offset) {
+		decoded_blocks++;
+		offset = word_offset;
+		const uint32_t lookup = lookup_table[block_index];
+		const uint32_t bnd = (lookup >> 24) & 3u;
+		if (bnd != 0)
+		{
+			const uint32_t comp = (lookup >> 26) & 3u;
+			const uint32_t lvl = (lookup >> 28) & 7u;
+			uint32_t idx = active_hf_blocks[comp][lvl]++;
+			if (packed && lvl < DecompositionLevels - 1)
+				active_block_list[comp][lvl][idx] = { lookup & 0x03ffffffu, word_offset };
+		}
+	};
+
+	for (;;)
+	{
+		if (!advance_empty())
+			return false;
+		if (span_idx == num_spans)
+			return true;
+
+		// Fast path: bulk-copy contiguous unique blocks within the current span directly into UMA payload.
+		if (uma.offset_ptr && uma.payload_ptr && !uma.submitted && payload_data_cpu.empty() && last_seq != UINT32_MAX)
+		{
+			const uint8_t *cur = static_cast<const uint8_t *>(spans[span_idx].data) + span_off;
+			size_t avail = spans[span_idx].size - span_off;
+			if (avail >= sizeof(BitstreamHeader))
+			{
+				uint32_t *offset_table = uma.offset_ptr;
+				uint32_t *uma_payload = uma.payload_ptr;
+				size_t written = uma.payload_written_words;
+				const size_t cap = uma.payload_cap_words;
+				const uint32_t cur_seq = last_seq;
+				int dec_blocks = decoded_blocks;
+
+				const uint8_t *run_src = nullptr;
+				size_t run_dst_words = 0;
+				size_t run_bytes = 0;
+
+				auto flush_run = [&]() {
+					if (run_bytes != 0)
+					{
+						memcpy(uma_payload + run_dst_words, run_src, run_bytes);
+						run_bytes = 0;
+					}
+				};
+
+				while (avail >= sizeof(BitstreamHeader))
+				{
+					BitstreamHeader header;
+					memcpy(&header, cur, sizeof(header));
+					if (header.extended != 0 || header.sequence != cur_seq)
+						break;
+
+					const uint32_t words = header.payload_words;
+					const size_t packet_size = size_t(words) * sizeof(uint32_t);
+					const uint32_t block_index = header.block_index;
+					if (words < sizeof(header) / sizeof(uint32_t) || packet_size > avail ||
+					    block_index >= max_blocks || written + words + 4 > cap)
+						break;
+
+					uint32_t &offset = offset_table[block_index];
+					if (offset == UINT32_MAX)
+					{
+						dec_blocks++;
+						offset = uint32_t(written);
+						const uint32_t lookup = lookup_table[block_index];
+						const uint32_t bnd = (lookup >> 24) & 3u;
+						if (bnd != 0)
+						{
+							const uint32_t comp = (lookup >> 26) & 3u;
+							const uint32_t lvl = (lookup >> 28) & 7u;
+							uint32_t idx = active_hf_blocks[comp][lvl]++;
+							if (packed && lvl < DecompositionLevels - 1)
+								active_block_list[comp][lvl][idx] = { lookup & 0x03ffffffu, uint32_t(written) };
+						}
+						if (run_bytes == 0)
+						{
+							run_src = cur;
+							run_dst_words = written;
+						}
+						run_bytes += packet_size;
+						written += words;
+					}
+					else
+					{
+						flush_run();
+					}
+
+					cur += packet_size;
+					avail -= packet_size;
+				}
+
+				flush_run();
+				span_off = spans[span_idx].size - avail;
+				uma.payload_written_words = written;
+				decoded_blocks = dec_blocks;
+
+				if (avail == 0)
+					continue;
+			}
+		}
+
+		// Handle a single record: padding, extended sequence header, straddling header/payload,
+		// sequence transition, or non-UMA / overflow fallback.
+		uint8_t hdr_bytes[sizeof(BitstreamHeader)];
+		if (!read_bytes(hdr_bytes, sizeof(hdr_bytes)))
+		{
+			LOGE("Did not consume packet completely.\n");
+			return false;
+		}
+
+		if (skip_padding_records)
+		{
+			uint32_t first_word;
+			memcpy(&first_word, hdr_bytes, sizeof(first_word));
+			if (first_word == 0xffffffffu)
+			{
+				uint32_t pad_words;
+				memcpy(&pad_words, hdr_bytes + sizeof(uint32_t), sizeof(pad_words));
+				if (size_t(pad_words) > SIZE_MAX / sizeof(uint32_t) ||
+				    !skip_bytes(size_t(pad_words) * sizeof(uint32_t)))
+				{
+					LOGE("Padding record exceeds remaining span bytes.\n");
+					return false;
+				}
+				continue;
+			}
+		}
+
+		BitstreamHeader header;
+		memcpy(&header, hdr_bytes, sizeof(header));
+
+		if (header.extended != 0)
+		{
+			BitstreamSequenceHeader seq;
+			memcpy(&seq, hdr_bytes, sizeof(seq));
+
+			if (seq.chroma_resolution != int(chroma))
+			{
+				LOGE("Chroma resolution mismatch!\n");
+				return false;
+			}
+
+			uint8_t diff = (header.sequence - last_seq) & SequenceCountMask;
+			if (last_seq != UINT32_MAX && diff > (SequenceCountMask / 2))
+				return true;
+
+			if (last_seq == UINT32_MAX || diff != 0)
+			{
+				clear();
+				last_seq = header.sequence;
+			}
+
+			if (seq.code == BITSTREAM_EXTENDED_CODE_START_OF_FRAME)
+			{
+				if (seq.width_minus_1 + 1 != width || seq.height_minus_1 + 1 != height)
+				{
+					LOGE("Dimension mismatch in seq packet, (%d, %d) != (%d, %d)\n",
+					     seq.width_minus_1 + 1, seq.height_minus_1 + 1, width, height);
+					return false;
+				}
+
+				total_blocks_in_sequence = int(seq.total_blocks);
+			}
+			else
+			{
+				LOGE("Unrecognized sequence header mode %u.\n", seq.code);
+				return false;
+			}
+
+			continue;
+		}
+
+		const uint32_t words = header.payload_words;
+		if (words < sizeof(BitstreamHeader) / sizeof(uint32_t))
+		{
+			LOGE("payload_words is not large enough.\n");
+			return false;
+		}
+
+		const size_t body_bytes = (size_t(words) - sizeof(BitstreamHeader) / sizeof(uint32_t)) * sizeof(uint32_t);
+
+		bool restart;
+		if (last_seq == UINT32_MAX)
+		{
+			restart = true;
+		}
+		else
+		{
+			uint8_t diff = (header.sequence - last_seq) & SequenceCountMask;
+			if (diff > (SequenceCountMask / 2))
+				return true;
+			restart = diff != 0;
+		}
+
+		if (restart)
+		{
+			clear();
+			last_seq = header.sequence;
+		}
+
+		if (header.block_index >= max_blocks)
+		{
+			LOGE("block_index %u is out of bounds (>= %d).\n", header.block_index, block_count_32x32);
+			return false;
+		}
+
+		uint32_t *offset_table = uma_offset_table();
+		uint32_t &offset = offset_table[header.block_index];
+		if (offset != UINT32_MAX)
+		{
+			if (!skip_bytes(body_bytes))
+			{
+				LOGE("Duplicate packet payload exceeds remaining span bytes.\n");
+				return false;
+			}
+			continue;
+		}
+
+		if (uma.payload_ptr &&
+		    !uma.submitted &&
+		    payload_data_cpu.empty() &&
+		    uma.payload_written_words + words + 4 <= uma.payload_cap_words)
+		{
+			uint8_t *dst = reinterpret_cast<uint8_t *>(uma.payload_ptr + uma.payload_written_words);
+			memcpy(dst, hdr_bytes, sizeof(hdr_bytes));
+			if (body_bytes > 0 && !read_bytes(dst + sizeof(hdr_bytes), body_bytes))
+			{
+				LOGE("Packet payload exceeds remaining span bytes.\n");
+				return false;
+			}
+			record_block_meta(header.block_index, offset, uint32_t(uma.payload_written_words));
+			uma.payload_written_words += words;
+		}
+		else
+		{
+			size_t old_size = payload_data_cpu.size();
+			payload_data_cpu.resize(old_size + words);
+			uint8_t *dst = reinterpret_cast<uint8_t *>(payload_data_cpu.data() + old_size);
+			memcpy(dst, hdr_bytes, sizeof(hdr_bytes));
+			if (body_bytes > 0 && !read_bytes(dst + sizeof(hdr_bytes), body_bytes))
+			{
+				payload_data_cpu.resize(old_size);
+				LOGE("Packet payload exceeds remaining span bytes.\n");
+				return false;
+			}
+			record_block_meta(header.block_index, offset, uint32_t(uma.payload_written_words + old_size));
+		}
+	}
+}
+
 void Decoder::Impl::init_block_meta()
 {
 	WaveletBuffers::init_block_meta();
@@ -758,8 +1114,10 @@ void Decoder::Impl::init_block_meta()
 			device->set_name(*active_blocks_buffer, "active-blocks");
 	}
 
+	static_assert(NumComponents <= 4, "Component index must fit in 2 bits of packed block_lookup.");
+	static_assert(DecompositionLevels <= 8, "Decomposition level must fit in 3 bits of packed block_lookup.");
 	dequant_offset_buffer_cpu.resize(block_count_32x32);
-	block_lookup.assign(block_count_32x32, {});
+	block_lookup.assign(block_count_32x32, 0u);
 	for (int level = 0; level < DecompositionLevels; level++)
 	{
 		for (int component = 0; component < NumComponents; component++)
@@ -773,16 +1131,14 @@ void Decoder::Impl::init_block_meta()
 			{
 				auto &m = block_meta[component][level][band];
 				total_level_blocks += size_t(m.block_count_32x32);
-				uint8_t clb = uint8_t((level << 4) | (component << 2) | band);
+				uint32_t meta_bits = (uint32_t(band) << 24) | (uint32_t(component) << 26) | (uint32_t(level) << 28);
 				int stride = std::max(1, m.block_stride_32x32);
 				for (int i = 0; i < m.block_count_32x32; i++)
 				{
 					uint32_t bx = uint32_t(i % stride);
 					uint32_t by = uint32_t(i / stride);
-					block_lookup[m.block_offset_32x32 + i] = {
-						(bx & 0xfffu) | ((by & 0xfffu) << 12) | (uint32_t(band) << 24),
-						clb
-					};
+					block_lookup[m.block_offset_32x32 + i] =
+						(bx & 0xfffu) | ((by & 0xfffu) << 12) | meta_bits;
 				}
 			}
 
@@ -1752,6 +2108,11 @@ void Decoder::clear()
 bool Decoder::push_packet(const void *data, size_t size)
 {
 	return impl->push_packet(data, size);
+}
+
+bool Decoder::push_spans(const PacketSpan *spans, size_t num_spans, bool skip_padding_records)
+{
+	return impl->push_spans(spans, num_spans, skip_padding_records);
 }
 
 bool Decoder::decode(Vulkan::CommandBuffer &cmd, const ViewBuffers &views)

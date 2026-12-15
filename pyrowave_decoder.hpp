@@ -30,8 +30,15 @@ public:
 
 	static bool device_prefers_fragment_path(Vulkan::Device &device);
 
+	struct PacketSpan
+	{
+		const void *data;
+		size_t size;
+	};
+
 	void clear();
 	bool push_packet(const void *data, size_t size);
+	bool push_spans(const PacketSpan *spans, size_t num_spans, bool skip_padding_records = false);
 
 	// If fragment path is enabled, the command buffer must support graphics operations.
 	// To synchronize, synchronize with COLOR_OUTPUT / COLOR_ATTACHMENT_WRITE / COLOR_ATTACHMENT_OPTIMAL.
