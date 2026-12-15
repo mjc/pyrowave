@@ -846,6 +846,240 @@ static void test_basic_system_stability(bool realtime_prio)
 	pyrowave_device_destroy(device);
 }
 
+static std::vector<pyrowave_packet_span> split_into_spans(const std::vector<uint8_t> &raw, size_t chunk_size,
+                                                          bool interleave_empty)
+{
+	std::vector<pyrowave_packet_span> spans;
+	for (size_t off = 0; off < raw.size(); off += chunk_size)
+	{
+		if (interleave_empty)
+			spans.push_back({ nullptr, 0 });
+		size_t len = std::min(chunk_size, raw.size() - off);
+		spans.push_back({ raw.data() + off, len });
+	}
+	if (interleave_empty)
+		spans.push_back({ nullptr, 0 });
+	return spans;
+}
+
+static void test_decoder_push_spans()
+{
+	pyrowave_device device;
+	CHECKED(pyrowave_create_default_device(&device));
+
+	constexpr int Width = 512;
+	constexpr int Height = 512;
+
+	pyrowave_encoder_create_info enc_info = {};
+	enc_info.device = device;
+	enc_info.width = Width;
+	enc_info.height = Height;
+	enc_info.chroma = PYROWAVE_CHROMA_SUBSAMPLING_420;
+
+	pyrowave_encoder encoder;
+	CHECKED(pyrowave_encoder_create(&enc_info, &encoder));
+
+	pyrowave_decoder_create_info dec_info = {};
+	dec_info.device = device;
+	dec_info.width = Width;
+	dec_info.height = Height;
+	dec_info.chroma = PYROWAVE_CHROMA_SUBSAMPLING_420;
+
+	pyrowave_decoder decoder;
+	CHECKED(pyrowave_decoder_create(&dec_info, &decoder));
+
+	// Build noisy high-entropy frame so 350 KB budget exceeds initial 256 KB UMA slot capacity.
+	std::vector<uint8_t> luma(Width * Height);
+	std::vector<uint16_t> cbcr((Width / 2) * (Height / 2));
+	uint32_t rng = 0x12345678u;
+	auto next_byte = [&]() -> uint8_t {
+		rng ^= rng << 13;
+		rng ^= rng >> 17;
+		rng ^= rng << 5;
+		return uint8_t(rng & 0xffu);
+	};
+	for (auto &v : luma)
+		v = next_byte();
+	for (auto &v : cbcr)
+		v = uint16_t(next_byte()) | (uint16_t(next_byte()) << 8);
+
+	pyrowave_cpu_buffer encode_buffer = {};
+	encode_buffer.format = PYROWAVE_CPU_BUFFER_FORMAT_NV12;
+	encode_buffer.row_stride_in_bytes[0] = Width;
+	encode_buffer.row_stride_in_bytes[1] = Width;
+	encode_buffer.plane_size_in_bytes[0] = Width * Height;
+	encode_buffer.plane_size_in_bytes[1] = Width * Height / 2;
+	encode_buffer.data[0] = luma.data();
+	encode_buffer.data[1] = cbcr.data();
+	encode_buffer.width = Width;
+	encode_buffer.height = Height;
+
+	std::vector<uint8_t> ref_y(Width * Height), ref_cb((Width / 2) * (Height / 2)), ref_cr((Width / 2) * (Height / 2));
+	std::vector<uint8_t> out_y(Width * Height), out_cb((Width / 2) * (Height / 2)), out_cr((Width / 2) * (Height / 2));
+
+	auto make_decode_buf = [&](std::vector<uint8_t> &y, std::vector<uint8_t> &cb, std::vector<uint8_t> &cr) {
+		pyrowave_cpu_buffer buf = {};
+		buf.format = PYROWAVE_CPU_BUFFER_FORMAT_YUV420P;
+		buf.row_stride_in_bytes[0] = Width;
+		buf.row_stride_in_bytes[1] = Width / 2;
+		buf.row_stride_in_bytes[2] = Width / 2;
+		buf.plane_size_in_bytes[0] = Width * Height;
+		buf.plane_size_in_bytes[1] = Width * Height / 4;
+		buf.plane_size_in_bytes[2] = Width * Height / 4;
+		buf.data[0] = y.data();
+		buf.data[1] = cb.data();
+		buf.data[2] = cr.data();
+		buf.width = Width;
+		buf.height = Height;
+		return buf;
+	};
+
+	auto ref_buf = make_decode_buf(ref_y, ref_cb, ref_cr);
+	auto out_buf = make_decode_buf(out_y, out_cb, out_cr);
+
+	auto encode_frame = [&](size_t budget, std::vector<uint8_t> &bitstream, std::vector<pyrowave_packet> &packets) {
+		pyrowave_rate_control rc = { budget };
+		CHECKED(pyrowave_encoder_encode_cpu(encoder, &encode_buffer, &rc));
+		size_t num_packets = 0, after_packets = 0;
+		CHECKED(pyrowave_encoder_compute_num_packets(encoder, 1376, &num_packets));
+		ASSERT_THAT(num_packets > 2);
+		packets.resize(num_packets);
+		bitstream.resize(budget);
+		CHECKED(pyrowave_encoder_packetize(encoder, packets.data(), 1376, &after_packets,
+		                                   bitstream.data(), bitstream.size()));
+		ASSERT_THAT(num_packets == after_packets);
+	};
+
+	// Basic API validation.
+	ASSERT_THAT(pyrowave_decoder_push_spans(nullptr, nullptr, 0) == PYROWAVE_ERROR_INVALID_ARGUMENT);
+	ASSERT_THAT(pyrowave_decoder_push_spans(decoder, nullptr, 1) == PYROWAVE_ERROR_INVALID_ARGUMENT);
+	CHECKED(pyrowave_decoder_push_spans(decoder, nullptr, 0));
+
+	// 1. Standard frame (~100 KB, fits in initial UMA slot): verify straddling headers/payloads
+	//    and duplicate blocks.
+	std::vector<uint8_t> small_bs;
+	std::vector<pyrowave_packet> small_pkts;
+	encode_frame(96 * 1024, small_bs, small_pkts);
+
+	std::vector<uint8_t> contiguous;
+	for (const auto &p : small_pkts)
+		contiguous.insert(contiguous.end(), small_bs.data() + p.offset, small_bs.data() + p.offset + p.size);
+
+	// Decode reference with push_packet.
+	pyrowave_decoder_clear(decoder);
+	for (const auto &p : small_pkts)
+		CHECKED(pyrowave_decoder_push_packet(decoder, small_bs.data() + p.offset, p.size));
+	ASSERT_THAT(pyrowave_decoder_decode_is_ready(decoder, false));
+	CHECKED(pyrowave_decoder_decode_cpu_buffer_synchronous(decoder, &ref_buf));
+
+	// Split across prime/odd/UDP chunk sizes so headers and payloads straddle at every alignment.
+	const size_t chunk_sizes[] = { 1, 3, 5, 7, 13, 64, 1376 };
+	for (size_t chunk : chunk_sizes)
+	{
+		pyrowave_decoder_clear(decoder);
+		auto spans = split_into_spans(contiguous, chunk, chunk == 7);
+		CHECKED(pyrowave_decoder_push_spans(decoder, spans.data(), spans.size()));
+		ASSERT_THAT(pyrowave_decoder_decode_is_ready(decoder, false));
+		std::fill(out_y.begin(), out_y.end(), 0);
+		std::fill(out_cb.begin(), out_cb.end(), 0);
+		std::fill(out_cr.begin(), out_cr.end(), 0);
+		CHECKED(pyrowave_decoder_decode_cpu_buffer_synchronous(decoder, &out_buf));
+		ASSERT_THAT(out_y == ref_y && out_cb == ref_cb && out_cr == ref_cr);
+	}
+
+	// Interleave duplicate packets across span boundaries to exercise coalesced run flushes and duplicate skips.
+	std::vector<uint8_t> duped;
+	for (size_t i = 0; i < small_pkts.size(); i++)
+	{
+		const auto &p = small_pkts[i];
+		duped.insert(duped.end(), small_bs.data() + p.offset, small_bs.data() + p.offset + p.size);
+		if (i == 1 || i == small_pkts.size() / 2)
+			duped.insert(duped.end(), small_bs.data() + p.offset, small_bs.data() + p.offset + p.size);
+	}
+
+	for (size_t chunk : { size_t(3), size_t(17), size_t(1376) })
+	{
+		pyrowave_decoder_clear(decoder);
+		auto spans = split_into_spans(duped, chunk, false);
+		CHECKED(pyrowave_decoder_push_spans(decoder, spans.data(), spans.size()));
+		ASSERT_THAT(pyrowave_decoder_decode_is_ready(decoder, false));
+		std::fill(out_y.begin(), out_y.end(), 0);
+		std::fill(out_cb.begin(), out_cb.end(), 0);
+		std::fill(out_cr.begin(), out_cr.end(), 0);
+		CHECKED(pyrowave_decoder_decode_cpu_buffer_synchronous(decoder, &out_buf));
+		ASSERT_THAT(out_y == ref_y && out_cb == ref_cb && out_cr == ref_cr);
+	}
+
+	// Truncated header / payload error handling.
+	{
+		std::vector<uint8_t> trunc_hdr = { 1, 2, 3 };
+		pyrowave_packet_span s = { trunc_hdr.data(), trunc_hdr.size() };
+		pyrowave_decoder_clear(decoder);
+		ASSERT_THAT(pyrowave_decoder_push_spans(decoder, &s, 1) == PYROWAVE_ERROR_INVALID_ARGUMENT);
+
+		std::vector<uint8_t> trunc_payload(contiguous.begin(), contiguous.end() - 4);
+		auto pay_trunc_spans = split_into_spans(trunc_payload, 19, false);
+		pyrowave_decoder_clear(decoder);
+		ASSERT_THAT(pyrowave_decoder_push_spans(decoder, pay_trunc_spans.data(), pay_trunc_spans.size()) ==
+		            PYROWAVE_ERROR_INVALID_ARGUMENT);
+	}
+
+	// 2. Late-packet re-decode path (uma.submitted == true): decode partial frame, push rest, re-decode.
+	{
+		size_t mid = small_pkts.size() / 2;
+		std::vector<uint8_t> first_half, second_half;
+		for (size_t i = 0; i < mid; i++)
+			first_half.insert(first_half.end(), small_bs.data() + small_pkts[i].offset,
+			                  small_bs.data() + small_pkts[i].offset + small_pkts[i].size);
+		for (size_t i = mid; i < small_pkts.size(); i++)
+			second_half.insert(second_half.end(), small_bs.data() + small_pkts[i].offset,
+			                   small_bs.data() + small_pkts[i].offset + small_pkts[i].size);
+
+		pyrowave_decoder_clear(decoder);
+		auto s1 = split_into_spans(first_half, 137, false);
+		CHECKED(pyrowave_decoder_push_spans(decoder, s1.data(), s1.size()));
+		CHECKED(pyrowave_decoder_decode_cpu_buffer_synchronous(decoder, &out_buf));
+
+		auto s2 = split_into_spans(second_half, 137, false);
+		CHECKED(pyrowave_decoder_push_spans(decoder, s2.data(), s2.size()));
+		std::fill(out_y.begin(), out_y.end(), 0);
+		std::fill(out_cb.begin(), out_cb.end(), 0);
+		std::fill(out_cr.begin(), out_cr.end(), 0);
+		CHECKED(pyrowave_decoder_decode_cpu_buffer_synchronous(decoder, &out_buf));
+		ASSERT_THAT(out_y == ref_y && out_cb == ref_cb && out_cr == ref_cr);
+	}
+
+	// 3. Capacity growth (> 256 KB initial UMA slot buffer): 350 KB budget frame.
+	{
+		std::vector<uint8_t> big_bs;
+		std::vector<pyrowave_packet> big_pkts;
+		encode_frame(350 * 1024, big_bs, big_pkts);
+		std::vector<uint8_t> big_contig;
+		for (const auto &p : big_pkts)
+			big_contig.insert(big_contig.end(), big_bs.data() + p.offset, big_bs.data() + p.offset + p.size);
+		ASSERT_THAT(big_contig.size() > 256 * 1024);
+
+		pyrowave_decoder_clear(decoder);
+		for (const auto &p : big_pkts)
+			CHECKED(pyrowave_decoder_push_packet(decoder, big_bs.data() + p.offset, p.size));
+		CHECKED(pyrowave_decoder_decode_cpu_buffer_synchronous(decoder, &ref_buf));
+
+		pyrowave_decoder_clear(decoder);
+		auto big_spans = split_into_spans(big_contig, 1376, false);
+		CHECKED(pyrowave_decoder_push_spans(decoder, big_spans.data(), big_spans.size()));
+		ASSERT_THAT(pyrowave_decoder_decode_is_ready(decoder, false));
+		std::fill(out_y.begin(), out_y.end(), 0);
+		std::fill(out_cb.begin(), out_cb.end(), 0);
+		std::fill(out_cr.begin(), out_cr.end(), 0);
+		CHECKED(pyrowave_decoder_decode_cpu_buffer_synchronous(decoder, &out_buf));
+		ASSERT_THAT(out_y == ref_y && out_cb == ref_cb && out_cr == ref_cr);
+	}
+
+	pyrowave_decoder_destroy(decoder);
+	pyrowave_encoder_destroy(encoder);
+	pyrowave_device_destroy(device);
+}
+
 int main()
 {
 	printf("Running system stability test ...\n");
@@ -866,6 +1100,9 @@ int main()
 	test_extended_cpu_formats(true);
 
 	test_error_correction_api();
+
+	printf("Running push_spans tests ...\n");
+	test_decoder_push_spans();
 
 	// Validate that we handle error inputs gracefully.
 	printf("Running error handling tests ...\n");
