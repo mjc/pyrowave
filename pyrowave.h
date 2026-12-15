@@ -209,6 +209,23 @@ pyrowave_device_set_queue_type(pyrowave_device device, VkQueueFlagBits queue_fla
 PYROWAVE_PUBLIC_API bool
 pyrowave_device_confirm_interop_support(pyrowave_device device);
 
+// Initializes Granite's Vulkan pipeline cache (or VK_EXT_pipeline_binary cache)
+// from caller-owned serialized bytes previously returned by
+// pyrowave_device_get_pipeline_cache_data().
+// Call before creating encoders or decoders so compiled pipelines use and
+// populate the cache. Pass data = NULL and size = 0 to create a fresh empty cache.
+// The buffer is consumed synchronously and may be freed immediately on return.
+PYROWAVE_PUBLIC_API pyrowave_result
+pyrowave_device_init_pipeline_cache(pyrowave_device device, const void *data, size_t size);
+
+// Serializes the device's current pipeline cache into caller-owned memory.
+// If data is NULL, writes the required byte size to *size and returns PYROWAVE_SUCCESS.
+// Otherwise, *size must be at least the required size; on return *size is updated to the
+// number of bytes written. If *size is too small, updates *size to the required size and
+// returns PYROWAVE_ERROR_INVALID_ARGUMENT.
+PYROWAVE_PUBLIC_API pyrowave_result
+pyrowave_device_get_pipeline_cache_data(pyrowave_device device, void *data, size_t *size);
+
 // All encoders and decoders must have been destroyed before destroying the device.
 PYROWAVE_PUBLIC_API void pyrowave_device_destroy(pyrowave_device device);
 ////
