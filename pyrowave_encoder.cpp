@@ -63,16 +63,9 @@ struct AnalyzeRateControlPushData
 	uint32_t block_index_shamt;
 };
 
-struct RDOperation
-{
-	int32_t quant;
-	uint16_t block_offset;
-	uint16_t block_saving;
-};
-
 struct Encoder::Impl final : public WaveletBuffers
 {
-	BufferHandle bucket_buffer, meta_buffer, block_stat_buffer, payload_data, quant_buffer;
+	BufferHandle bucket_buffer, rdo_block_buckets, rdo_block_savings, meta_buffer, block_stat_buffer, payload_data, quant_buffer;
 
 	bool encode(CommandBuffer &cmd, const ViewBuffers &views, const BitstreamBuffers &buffers);
 	bool encode_pre_transformed(CommandBuffer &cmd, const BitstreamBuffers &buffers, float quant_scale);
@@ -200,12 +193,17 @@ void Encoder::Impl::init_block_meta()
 	quant_buffer = device->create_buffer(info);
 	device->set_name(*quant_buffer, "quant-buffer");
 
-	info.size = RDOBucketOffset;
-	info.size += NumRDOBuckets * BlockSpaceSubdivision * sizeof(uint32_t);
-	info.size += NumRDOBuckets * compute_block_count_per_subdivision(block_count_32x32) *
-	             BlockSpaceSubdivision * sizeof(RDOperation);
+	info.size = RDOBucketOffset + NumRDOBuckets * BlockSpaceSubdivision * sizeof(uint32_t);
 	bucket_buffer = device->create_buffer(info);
 	device->set_name(*bucket_buffer, "bucket-buffer");
+
+	info.size = std::max<size_t>(1, size_t(block_count_32x32)) * 16;
+	rdo_block_buckets = device->create_buffer(info);
+	device->set_name(*rdo_block_buckets, "rdo-block-buckets");
+
+	info.size = std::max<size_t>(1, size_t(block_count_32x32)) * 32;
+	rdo_block_savings = device->create_buffer(info);
+	device->set_name(*rdo_block_savings, "rdo-block-savings");
 }
 
 bool Encoder::Impl::block_packing(CommandBuffer &cmd, const BitstreamBuffers &buffers, float quant_scale)
@@ -295,26 +293,28 @@ bool Encoder::Impl::resolve_rdo(CommandBuffer &cmd, size_t target_payload_size)
 
 	cmd.set_specialization_constant_mask(1);
 
+	uint32_t wg_size = 0;
 	if (device->supports_subgroup_size_log2(true, 6, 6))
 	{
-		cmd.set_specialization_constant(0, 64);
 		cmd.set_subgroup_size_log2(true, 6, 6);
+		wg_size = 64;
 	}
 	else if (device->supports_subgroup_size_log2(true, 4, 4))
 	{
-		cmd.set_specialization_constant(0, 16);
 		cmd.set_subgroup_size_log2(true, 4, 4);
+		wg_size = 16;
 	}
 	else if (device->supports_subgroup_size_log2(true, 5, 5))
 	{
-		cmd.set_specialization_constant(0, 32);
 		cmd.set_subgroup_size_log2(true, 5, 5);
+		wg_size = 32;
 	}
 	else
 	{
 		LOGI("No compatible subgroup size config.\n");
 		return false;
 	}
+	cmd.set_specialization_constant(0, wg_size);
 
 	cmd.set_program(shaders.resolve_rate_control);
 
@@ -322,14 +322,24 @@ bool Encoder::Impl::resolve_rdo(CommandBuffer &cmd, size_t target_payload_size)
 	{
 		uint32_t target_payload_size;
 		uint32_t num_blocks_per_subdivision;
+		uint32_t total_blocks;
+		uint32_t num_block_wgs;
+		uint32_t block_index_shamt;
 	} push = {};
 
+	uint32_t blocks_per_subdiv = compute_block_count_per_subdivision(block_count_32x32);
+	uint32_t num_block_wgs = (uint32_t(block_count_32x32) + wg_size - 1) / wg_size;
 	push.target_payload_size = target_payload_size / sizeof(uint32_t);
-	push.num_blocks_per_subdivision = compute_block_count_per_subdivision(block_count_32x32);
+	push.num_blocks_per_subdivision = blocks_per_subdiv;
+	push.total_blocks = uint32_t(block_count_32x32);
+	push.num_block_wgs = num_block_wgs;
+	push.block_index_shamt = Util::floor_log2(blocks_per_subdiv);
 	cmd.push_constants(&push, 0, sizeof(push));
 	cmd.set_storage_buffer(0, 0, *bucket_buffer);
 	cmd.set_storage_buffer(0, 1, *quant_buffer);
-	cmd.dispatch(NumRDOBuckets * BlockSpaceSubdivision, 1, 1);
+	cmd.set_storage_buffer(0, 2, *rdo_block_buckets);
+	cmd.set_storage_buffer(0, 3, *rdo_block_savings);
+	cmd.dispatch(num_block_wgs + 1, 1, 1);
 
 	cmd.barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
 	            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
@@ -393,6 +403,8 @@ bool Encoder::Impl::analyze_rdo(CommandBuffer &cmd)
 
 				cmd.set_storage_buffer(0, 0, *bucket_buffer);
 				cmd.set_storage_buffer(0, 1, *block_stat_buffer);
+				cmd.set_storage_buffer(0, 2, *rdo_block_buckets);
+				cmd.set_storage_buffer(0, 3, *rdo_block_savings);
 
 				cmd.dispatch((level_width + 31) / 32, (level_height + 31) / 32, 1);
 			}
@@ -1183,7 +1195,6 @@ bool Encoder::Impl::encode_pre_transformed(
 {
 	cmd.fill_buffer(*payload_data, 0, 0, 2 * sizeof(uint32_t));
 	cmd.fill_buffer(*bucket_buffer, 0);
-	cmd.fill_buffer(*quant_buffer, 0);
 
 	// Don't need to read the payload offset counter until quantizer.
 	cmd.barrier(VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
@@ -1210,7 +1221,6 @@ bool Encoder::Impl::encode(CommandBuffer &cmd, const ViewBuffers &views, const B
 
 	cmd.fill_buffer(*payload_data, 0, 0, 2 * sizeof(uint32_t));
 	cmd.fill_buffer(*bucket_buffer, 0);
-	cmd.fill_buffer(*quant_buffer, 0);
 
 	cmd.enable_subgroup_size_control(true);
 	if (!dwt(cmd, views))

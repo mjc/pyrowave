@@ -110,23 +110,6 @@ void compute_quant_scale(float max_wave_texels, out uint quant_code, out float q
     }
 }
 
-float compute_square_error(mat2x4 v, int q, out uint num_significant_values)
-{
-    v = mat2x4(abs(v[0]), abs(v[1]));
-    mat2x4 iv = mat2x4(floor(ldexp(v[0], ivec4(-q))), trunc(ldexp(v[1], ivec4(-q))));
-    num_significant_values = 0;
-    for (int j = 0; j < 2; j++)
-        for (int i = 0; i < 4; i++)
-            if (iv[j][i] != 0.0)
-                num_significant_values++;
-    iv[0] += mix(vec4(0.0), vec4(0.5), notEqual(iv[0], vec4(0.0)));
-    iv[1] += mix(vec4(0.0), vec4(0.5), notEqual(iv[1], vec4(0.0)));
-    iv = mat2x4(trunc(ldexp(iv[0], ivec4(q))), trunc(ldexp(iv[1], ivec4(q))));
-    mat2x4 err = v - iv;
-    num_significant_values = subgroupClusteredAdd(num_significant_values, 8);
-    return (dot(err[0], err[0]) + dot(err[1], err[1])) * registers.rdo_distortion_scale;
-}
-
 struct QuantResult
 {
     float square_error;
@@ -136,25 +119,22 @@ struct QuantResult
     int quality_planes;
 };
 
-QuantResult compute_quant_stats(mat2x4 v, int q, int msb, int block4x2_max, float inv_quant_squared)
+QuantResult compute_quant_stats_q0(ivec4 abs_q0, ivec4 abs_q1, int msb, int block4x2_max)
 {
-    block4x2_max >>= q;
+    uint num_sig =
+        uint(abs_q0.x != 0) + uint(abs_q0.y != 0) + uint(abs_q0.z != 0) + uint(abs_q0.w != 0) +
+        uint(abs_q1.x != 0) + uint(abs_q1.y != 0) + uint(abs_q1.z != 0) + uint(abs_q1.w != 0);
+    uint wave8_num_significants = subgroupClusteredAdd(num_sig, 8);
 
-    uint wave8_num_significants;
     QuantResult result;
-
-    result.square_error = compute_square_error(v, q, wave8_num_significants) * inv_quant_squared;
+    result.square_error = 0.0;
     result.block4x2_shifted = block4x2_max;
-
     result.encode_cost_early = block4x2_max > 0 ? 1 : 0;
-    msb -= q;
-
     result.quality_planes = 0;
 
     if (msb >= 3)
     {
         result.quality_planes = msb - 2;
-        // Must encode the sign plane if we have quality planes.
         result.encode_cost_early = result.quality_planes + 1;
         result.block4x2_shifted >>= result.quality_planes;
     }
@@ -162,6 +142,37 @@ QuantResult compute_quant_stats(mat2x4 v, int q, int msb, int block4x2_max, floa
     result.encode_cost_early += findMSB(result.block4x2_shifted) + 1;
     result.encode_cost_late_bits = 8 * subgroupClusteredAdd(max(result.encode_cost_early - 1, 0), 8) + int(wave8_num_significants);
     return result;
+}
+
+void compute_quant_stats_q(vec4 abs_v0, vec4 abs_v1, ivec4 q0, ivec4 q1, int q, int msb, int block4x2_max,
+                           out float raw_square_error, out int encode_cost_late_bits)
+{
+    uint num_sig =
+        uint(q0.x != 0) + uint(q0.y != 0) + uint(q0.z != 0) + uint(q0.w != 0) +
+        uint(q1.x != 0) + uint(q1.y != 0) + uint(q1.z != 0) + uint(q1.w != 0);
+    uint wave8_num_significants = subgroupClusteredAdd(num_sig, 8);
+
+    int half_step = 1 << (q - 1);
+    ivec4 r0_i = (q0 << q) | mix(ivec4(0), ivec4(half_step), notEqual(q0, ivec4(0)));
+    ivec4 r1_i = (q1 << q) | mix(ivec4(0), ivec4(half_step), notEqual(q1, ivec4(0)));
+    vec4 err0 = abs_v0 - vec4(r0_i);
+    vec4 err1 = abs_v1 - vec4(r1_i);
+    raw_square_error = dot(err0, err0) + dot(err1, err1);
+
+    block4x2_max >>= q;
+    int block4x2_shifted = block4x2_max;
+    int encode_cost_early = block4x2_max > 0 ? 1 : 0;
+    msb -= q;
+
+    if (msb >= 3)
+    {
+        int quality_planes = msb - 2;
+        encode_cost_early = quality_planes + 1;
+        block4x2_shifted >>= quality_planes;
+    }
+
+    encode_cost_early += findMSB(block4x2_shifted) + 1;
+    encode_cost_late_bits = 8 * subgroupClusteredAdd(max(encode_cost_early - 1, 0), 8) + int(wave8_num_significants);
 }
 
 float square(float v)
@@ -204,7 +215,7 @@ void encode_payload(ivec2 block_index_8x8, mat2x4 texels)
 
     int msb = findMSB(max_absolute_value);
 
-    QuantResult result = compute_quant_stats(texels, 0, msb, block4x2_max, inv_quant_squared);
+    QuantResult result = compute_quant_stats_q0(abs_quant_texels0, abs_quant_texels1, msb, block4x2_max);
     int scan = scan_clustered8(result.encode_cost_early);
 
     uint global_offset = 0;
@@ -237,23 +248,32 @@ void encode_payload(ivec2 block_index_8x8, mat2x4 texels)
             uint16_t(result.encode_cost_late_bits));
     }
 
+    vec4 abs_v0 = abs(texels[0]);
+    vec4 abs_v1 = abs(texels[1]);
+    float error_scale = registers.rdo_distortion_scale * inv_quant_squared;
+    ivec4 shifted0 = abs_quant_texels0;
+    ivec4 shifted1 = abs_quant_texels1;
+
     for (int q = 1; q <= msb; q++)
     {
-        QuantResult quant_result = compute_quant_stats(texels, q, msb, block4x2_max, inv_quant_squared);
-        float square_error = subgroupClusteredAdd(quant_result.square_error, 8);
+        shifted0 >>= 1;
+        shifted1 >>= 1;
+        float raw_err;
+        int encode_cost_late_bits;
+        compute_quant_stats_q(abs_v0, abs_v1, shifted0, shifted1, q, msb, block4x2_max, raw_err, encode_cost_late_bits);
+        float square_error = subgroupClusteredAdd(raw_err, 8) * error_scale;
 
         if ((gl_SubgroupInvocationID & 7u) == 0)
         {
             block_stats.stats[block_index].errors[q] = QuantStats(
                 float16_t(min(square_error, 60000.0)),
-                uint16_t(quant_result.encode_cost_late_bits));
+                uint16_t(encode_cost_late_bits));
         }
     }
 
     // Record distortion for throwing away everything.
-    // Must be weighted like compute_square_error() so all quant options of a block share units.
-    float square_error = subgroupClusteredAdd(
-        (dot(texels[0], texels[0]) + dot(texels[1], texels[1])) * registers.rdo_distortion_scale * inv_quant_squared, 8);
+    // Must be weighted like compute_quant_stats_q() so all quant options of a block share units.
+    float square_error = subgroupClusteredAdd(dot(abs_v0, abs_v0) + dot(abs_v1, abs_v1), 8) * error_scale;
     if ((gl_SubgroupInvocationID & 7u) == 0)
         block_stats.stats[block_index].errors[msb + 1] = QuantStats(float16_t(min(60000.0, square_error)), uint16_t(0));
 

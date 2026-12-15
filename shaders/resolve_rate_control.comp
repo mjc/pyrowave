@@ -9,73 +9,155 @@
 
 layout(local_size_x_id = 0) in;
 
-struct RDOperation
-{
-    int quant;
-    uint block_offset_saving;
-};
-
 const int BLOCK_SPACE_SUBDIVISION = 16;
 
 layout(set = 0, binding = 0) readonly buffer Buckets
 {
     layout(offset = 4) int consumed_payload;
     layout(offset = 64) int total_savings_per_bucket[128 * BLOCK_SPACE_SUBDIVISION];
-    RDOperation rdo_operations[];
 } buckets;
 
-layout(set = 0, binding = 1) buffer QuantList
+layout(set = 0, binding = 1) writeonly buffer QuantList
 {
     int data[];
 } quant_data;
+
+layout(set = 0, binding = 2) readonly buffer RDOBlockBuckets
+{
+    uvec4 data[];
+} rdo_block_buckets;
+
+layout(set = 0, binding = 3) readonly buffer RDOBlockSavings
+{
+    uint data[];
+} rdo_block_savings;
 
 layout(push_constant) uniform Registers
 {
     uint target_payload_size;
     uint num_blocks_per_subdivision;
+    uint total_blocks;
+    uint num_block_wgs;
+    uint block_index_shamt;
 } registers;
+
+int find_max_q_below(uvec4 bv, uint limit)
+{
+    int best_q = 0;
+    for (int w = 0; w < 4; w++)
+    {
+        uint word = bv[w];
+        if (word == 0xffffffffu)
+            continue;
+        for (int j = 0; j < 4; j++)
+        {
+            uint b = bitfieldExtract(word, j * 8, 8);
+            if (b < limit)
+                best_q = w * 4 + j;
+        }
+    }
+    return best_q;
+}
 
 void main()
 {
-    int required_savings_per_bucket = int(buckets.consumed_payload) - int(registers.target_payload_size);
-    if (gl_WorkGroupID.x != 0)
+    int required_savings = buckets.consumed_payload - int(registers.target_payload_size);
+    if (required_savings <= 0)
     {
-        int prev_bucket_total = buckets.total_savings_per_bucket[gl_WorkGroupID.x - 1];
-        // This bucket is empty.
-        if (buckets.total_savings_per_bucket[gl_WorkGroupID.x] == prev_bucket_total)
+        if (gl_WorkGroupID.x < registers.num_block_wgs)
+        {
+            uint block_index = gl_WorkGroupID.x * gl_WorkGroupSize.x + gl_LocalInvocationID.x;
+            if (block_index < registers.total_blocks)
+                quant_data.data[block_index] = 0;
+        }
+        return;
+    }
+
+    // Lower bound in [0, 2048): first bucket*subdivision where cumulative savings >= required_savings.
+    uint lo = 0u;
+    uint hi = uint(128 * BLOCK_SPACE_SUBDIVISION);
+    for (int step = 0; step < 11; step++)
+    {
+        uint mid = (lo + hi) >> 1u;
+        if (buckets.total_savings_per_bucket[mid] >= required_savings)
+            hi = mid;
+        else
+            lo = mid + 1u;
+    }
+
+    uint cutoff_k = lo;
+    uint cutoff_bucket = cutoff_k >> 4u;
+    uint cutoff_subdiv = cutoff_k & 15u;
+
+    if (gl_WorkGroupID.x < registers.num_block_wgs)
+    {
+        uint block_index = gl_WorkGroupID.x * gl_WorkGroupSize.x + gl_LocalInvocationID.x;
+        if (block_index >= registers.total_blocks)
             return;
 
-        required_savings_per_bucket -= prev_bucket_total;
+        uint subdiv = block_index >> registers.block_index_shamt;
+        if (cutoff_k < uint(128 * BLOCK_SPACE_SUBDIVISION) && subdiv == cutoff_subdiv)
+            return;
+
+        uint limit = (cutoff_k >= uint(128 * BLOCK_SPACE_SUBDIVISION))
+            ? 128u
+            : (subdiv < cutoff_subdiv ? (cutoff_bucket + 1u) : cutoff_bucket);
+
+        uvec4 bv = rdo_block_buckets.data[block_index];
+        quant_data.data[block_index] = find_max_q_below(bv, limit);
     }
     else
     {
-        // This bucket is empty.
-        if (buckets.total_savings_per_bucket[gl_WorkGroupID.x] == 0)
+        // Single cutoff workgroup handles all blocks in cutoff_subdiv sequentially.
+        if (cutoff_k >= uint(128 * BLOCK_SPACE_SUBDIVISION))
             return;
-    }
 
-    // If all previous buckets can complete the job, skip.
-    if (required_savings_per_bucket <= 0)
-        return;
+        int rem_savings = required_savings - (cutoff_k > 0u ? buckets.total_savings_per_bucket[cutoff_k - 1u] : 0);
+        uint base_block = cutoff_subdiv << registers.block_index_shamt;
+        uint total_saved = 0u;
 
-    uint total_saved = 0;
+        for (uint i = 0u; i < registers.num_blocks_per_subdivision; i += gl_SubgroupSize)
+        {
+            uint block_index = base_block + i + gl_SubgroupInvocationID;
+            bool valid = (i + gl_SubgroupInvocationID < registers.num_blocks_per_subdivision) &&
+                         (block_index < registers.total_blocks);
 
-    for (uint i = 0; i < registers.num_blocks_per_subdivision && total_saved < required_savings_per_bucket; i += gl_SubgroupSize)
-    {
-        RDOperation op = RDOperation(0, 0);
-        if (i + gl_SubgroupInvocationID < registers.num_blocks_per_subdivision)
-            op = buckets.rdo_operations[gl_WorkGroupID.x * registers.num_blocks_per_subdivision + i + gl_SubgroupInvocationID];
+            int base_q = 0;
+            int cut_q = 0;
+            uint saving = 0u;
 
-        uint saving = bitfieldExtract(op.block_offset_saving, 16, 16);
-        uint block_offset = bitfieldExtract(op.block_offset_saving, 0, 16);
+            if (valid)
+            {
+                uvec4 bv = rdo_block_buckets.data[block_index];
+                for (int w = 0; w < 4; w++)
+                {
+                    uint word = bv[w];
+                    if (word == 0xffffffffu)
+                        continue;
+                    for (int j = 0; j < 4; j++)
+                    {
+                        uint b = bitfieldExtract(word, j * 8, 8);
+                        if (b < cutoff_bucket)
+                            base_q = w * 4 + j;
+                        else if (b == cutoff_bucket)
+                            cut_q = w * 4 + j;
+                    }
+                }
 
-        uint scan_saving = subgroupInclusiveAdd(saving);
+                if (cut_q != 0)
+                {
+                    uint word = rdo_block_savings.data[block_index * 8u + uint(cut_q >> 1)];
+                    saving = bitfieldExtract(word, (cut_q & 1) * 16, 16);
+                }
+            }
 
-        bool should_apply_quant = total_saved + scan_saving - saving < required_savings_per_bucket;
-        if (should_apply_quant && saving != 0)
-            atomicMax(quant_data.data[block_offset], op.quant);
+            uint scan_saving = subgroupInclusiveAdd(saving);
+            bool apply_cut = (saving != 0u) && (int(total_saved + scan_saving - saving) < rem_savings);
 
-        total_saved += subgroupShuffle(scan_saving, gl_SubgroupSize - 1);
+            if (valid)
+                quant_data.data[block_index] = apply_cut ? cut_q : base_q;
+
+            total_saved += subgroupShuffle(scan_saving, gl_SubgroupSize - 1u);
+        }
     }
 }
-
