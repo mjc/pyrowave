@@ -157,7 +157,7 @@ private:
 struct WaveletBuffers
 {
 	bool init(Vulkan::Device *device, int width, int height, ChromaSubsampling chroma, bool fragment_path,
-	          bool packed_2x2_wavelets = false);
+	          bool packed_2x2_wavelets = false, bool ll_only_wavelets = false);
 
 	uint32_t get_level_width(int level) const { return uint32_t(aligned_width >> (level + 1)); }
 	uint32_t get_level_height(int level) const { return uint32_t(aligned_height >> (level + 1)); }
@@ -214,6 +214,7 @@ struct WaveletBuffers
 	bool use_ssbo32_payload = false;
 	bool fragment_path = false;
 	bool packed_2x2_wavelets = false;
+	bool ll_only_wavelets = false;
 
 protected:
 	void init_samplers();

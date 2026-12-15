@@ -964,7 +964,7 @@ pyrowave_encoder_create(const pyrowave_encoder_create_info *info, pyrowave_encod
 	enc->width = info->width;
 	enc->height = info->height;
 
-	if (!enc->encoder.init(&info->device->device, info->width, info->height, enc->chroma))
+	if (!enc->encoder.init(&info->device->device, info->width, info->height, enc->chroma, true))
 	{
 		delete enc;
 		return PYROWAVE_ERROR_GENERIC;
