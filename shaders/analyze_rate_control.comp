@@ -13,18 +13,6 @@
 
 layout(local_size_x = 64) in;
 
-struct BlockMeta
-{
-    uint code_word;
-    uint offset;
-};
-
-struct RDOperation
-{
-    int quant;
-    uint block_offset_saving;
-};
-
 const int BLOCK_SPACE_SUBDIVISION = 16;
 
 layout(set = 0, binding = 0) buffer Buckets
@@ -32,7 +20,6 @@ layout(set = 0, binding = 0) buffer Buckets
     uint count;
     uint consumed_payload;
     layout(offset = 64) uint total_savings_per_bucket[128 * BLOCK_SPACE_SUBDIVISION];
-    RDOperation rdo_operations[];
 } buckets;
 
 struct QuantStats
@@ -52,6 +39,16 @@ layout(set = 0, binding = 1) readonly buffer SSBOBlockStats
     BlockStats stats[];
 } block_stats;
 
+layout(set = 0, binding = 2) writeonly buffer RDOBlockBuckets
+{
+    uvec4 data[];
+} rdo_block_buckets;
+
+layout(set = 0, binding = 3) writeonly buffer RDOBlockSavings
+{
+    uint data[];
+} rdo_block_savings;
+
 layout(push_constant) uniform Registers
 {
     ivec2 resolution;
@@ -67,7 +64,7 @@ layout(push_constant) uniform Registers
 
 shared uint shared_rate_cost[16];
 shared float shared_distortion[16];
-shared uint shared_tmp[4];
+shared uint shared_max_planes;
 
 // Perform operations that cause lower distortion first.
 uint distortion_to_bucket_index(float d, float cost, float d_base, float cost_base)
@@ -98,90 +95,150 @@ uint inclusive_max_clustered16(uint v)
     return v;
 }
 
-void emit_rdo_operations()
+void emit_rdo_operations(int block_index, uint max_planes)
 {
+    uint unquantized_cost = shared_rate_cost[0];
+    if (unquantized_cost == 0u)
+    {
+        if (gl_SubgroupInvocationID == 0u)
+            rdo_block_buckets.data[block_index] = uvec4(0xffffffffu);
+        return;
+    }
+
     float distortion;
     float cost;
 
-    if (gl_SubgroupInvocationID < 16)
+    if (gl_SubgroupInvocationID < 16u)
     {
-        cost = float(shared_rate_cost[gl_SubgroupInvocationID]);
-        distortion = shared_distortion[gl_SubgroupInvocationID];
+        uint idx = min(gl_SubgroupInvocationID, max_planes);
+        cost = float(shared_rate_cost[idx]);
+        distortion = shared_distortion[idx];
     }
     else
     {
         // Dummy values.
-        cost = float(shared_rate_cost[0]);
+        cost = float(unquantized_cost);
         distortion = 1e30;
     }
 
-    uint bucket_index = distortion_to_bucket_index(distortion, cost, shared_distortion[0], float(shared_rate_cost[0]));
-    if (gl_SubgroupInvocationID == 0)
-        bucket_index = 0;
+    uint bucket_index = distortion_to_bucket_index(distortion, cost, shared_distortion[0], float(unquantized_cost));
+    if (gl_SubgroupInvocationID == 0u)
+        bucket_index = 0u;
 
     // Constraints:
     // bucket_index for Q1 must be less than bucket_index for Q2 if Q1 < Q2.
     // If a high quant target sees very favorable RD, lower bucket indices for lower Q values.
     uint inclusive_bucket_index = inclusive_max_clustered16(bucket_index);
 
-    if (gl_SubgroupInvocationID == 0)
+    uint saving = 0u;
+    if (gl_SubgroupInvocationID > 0u && gl_SubgroupInvocationID <= max_planes)
     {
-        uint unquantized_cost = shared_rate_cost[0];
-        atomicAdd(buckets.consumed_payload, unquantized_cost);
+        uint prev_cost = shared_rate_cost[gl_SubgroupInvocationID - 1u];
+        uint cur_cost = shared_rate_cost[gl_SubgroupInvocationID];
+        saving = prev_cost - cur_cost;
     }
-    else if (gl_SubgroupInvocationID < 16)
-    {
-        uint saving = shared_rate_cost[gl_SubgroupInvocationID - 1] - shared_rate_cost[gl_SubgroupInvocationID];
 
-        if (saving != 0)
-        {
-            ivec2 block32x32_index = ivec2(gl_WorkGroupID.xy);
-            int block_index = registers.block_offset_32x32 +
-                block32x32_index.y * registers.block_stride_32x32 + block32x32_index.x;
-            uint subdivision = block_index >> registers.block_index_shamt;
-            atomicAdd(buckets.total_savings_per_bucket[inclusive_bucket_index * BLOCK_SPACE_SUBDIVISION + subdivision], saving);
-            buckets.rdo_operations[block_index + inclusive_bucket_index * registers.num_blocks_aligned] =
-                RDOperation(int(gl_SubgroupInvocationID), block_index | (saving << 16));
-        }
+    uint bucket_byte = (saving != 0u) ? inclusive_bucket_index : 0xffu;
+    uint lane4 = gl_SubgroupInvocationID & 3u;
+    uint packed_b = bucket_byte << (lane4 * 8u);
+    packed_b |= subgroupShuffleXor(packed_b, 1u);
+    packed_b |= subgroupShuffleXor(packed_b, 2u);
+    uint b0 = subgroupShuffle(packed_b, 0u);
+    uint b1 = subgroupShuffle(packed_b, 4u);
+    uint b2 = subgroupShuffle(packed_b, 8u);
+    uint b3 = subgroupShuffle(packed_b, 12u);
+
+    uint packed_s = saving | (subgroupShuffleXor(saving, 1u) << 16u);
+
+    if (gl_SubgroupInvocationID == 0u)
+    {
+        atomicAdd(buckets.consumed_payload, unquantized_cost);
+        rdo_block_buckets.data[block_index] = uvec4(b0, b1, b2, b3);
+    }
+
+    if (gl_SubgroupInvocationID < 16u && (gl_SubgroupInvocationID & 1u) == 0u)
+        rdo_block_savings.data[uint(block_index) * 8u + (gl_SubgroupInvocationID >> 1u)] = packed_s;
+
+    if (saving != 0u)
+    {
+        uint subdivision = uint(block_index) >> registers.block_index_shamt;
+        atomicAdd(buckets.total_savings_per_bucket[inclusive_bucket_index * BLOCK_SPACE_SUBDIVISION + subdivision], saving);
     }
 }
 
 void main()
 {
-    // Each workgroup processes a 64x64 block and computes all possible rate wins for every potential quant rate.
+    // Each workgroup processes a 32x32 block and computes all possible rate wins for every potential quant rate.
     uint index = gl_SubgroupInvocationID + gl_SubgroupSize * gl_SubgroupID;
     ivec2 block32x32_index = ivec2(gl_WorkGroupID.xy);
+    int block_index = registers.block_offset_32x32 +
+        block32x32_index.y * registers.block_stride_32x32 + block32x32_index.x;
     ivec2 local_block_index = ivec2(bitfieldExtract(index, 0, 2), bitfieldExtract(index, 2, 2));
     ivec2 block8x8_index = 4 * block32x32_index + local_block_index;
 
-    uint num_active_planes;
-
+    uint num_active_planes = 0u;
     bool block8x8_in_range = all(lessThan(block8x8_index, registers.resolution_8x8_blocks));
     int block_index_8x8 = registers.block_offset_8x8 +
         registers.block_stride_8x8 * block8x8_index.y +
         block8x8_index.x;
 
+    // Only lanes 0..15 need to fetch num_planes once if we share, or fetch per thread;
+    // compute workgroup-wide max_planes to skip all trailing q > max_planes!
     if (block8x8_in_range)
         num_active_planes = block_stats.stats[block_index_8x8].num_planes;
 
+    uint max_planes = num_active_planes;
+    if (gl_SubgroupSize == 16)
+    {
+        max_planes = subgroupMax(max_planes);
+    }
+    else
+    {
+        max_planes = max(max_planes, subgroupShuffleXor(max_planes, 1));
+        max_planes = max(max_planes, subgroupShuffleXor(max_planes, 2));
+        max_planes = max(max_planes, subgroupShuffleXor(max_planes, 4));
+        max_planes = max(max_planes, subgroupShuffleXor(max_planes, 8));
+    }
+
+    if (max_planes == 0u)
+    {
+        if (index == 0u)
+            rdo_block_buckets.data[block_index] = uvec4(0xffffffffu);
+        return;
+    }
+
+    max_planes = min(max_planes, 14u);
+
+    // Preload terminal distortion once for blocks that finish before max_planes.
+    float terminal_dist = 0.0;
+    if (block8x8_in_range && num_active_planes > 0u)
+        terminal_dist = float(block_stats.stats[block_index_8x8].errors[num_active_planes].square_error);
+
     uint bit_index = index >> 4;
 
-    for (uint i = bit_index; i < 16; i += 4)
+    for (uint i = bit_index; i <= max_planes; i += 4)
     {
         float dist = 0.0;
-        uint cost = 0;
+        uint cost = 0u;
 
-        if (block8x8_in_range)
+        if (block8x8_in_range && num_active_planes > 0u)
         {
-            QuantStats stats = block_stats.stats[block_index_8x8].errors[min(i, num_active_planes)];
-            dist = float(stats.square_error);
-            cost = uint(stats.payload_cost);
+            if (i < num_active_planes)
+            {
+                QuantStats stats = block_stats.stats[block_index_8x8].errors[i];
+                dist = float(stats.square_error);
+                cost = uint(stats.payload_cost);
+            }
+            else
+            {
+                dist = terminal_dist;
+            }
         }
 
         // 16 bits to encode the control codes, 8 bits to encode Q bits + quant scale.
         // Cost is encoded in terms of bits. 8x8 blocks are decoded in isolation.
-        if (cost != 0)
-            cost += 24;
+        if (cost != 0u)
+            cost += 24u;
 
         if (gl_SubgroupSize == 16)
         {
@@ -205,11 +262,11 @@ void main()
         {
             // Need to encode a header.
             // We can eliminate 32x32 blocks if everything decodes to 0.
-            if (cost != 0)
-                cost += 64;
+            if (cost != 0u)
+                cost += 64u;
 
             // Each packet is aligned to 4 bytes for practical reasons.
-            shared_rate_cost[i] = (cost + 31) >> 5;
+            shared_rate_cost[i] = (cost + 31u) >> 5u;
             shared_distortion[i] = dist;
         }
     }
@@ -217,5 +274,5 @@ void main()
     barrier();
 
     if (gl_SubgroupID == 0)
-        emit_rdo_operations();
+        emit_rdo_operations(block_index, max_planes);
 }
