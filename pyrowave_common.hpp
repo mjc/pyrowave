@@ -156,7 +156,11 @@ private:
 
 struct WaveletBuffers
 {
-	bool init(Vulkan::Device *device, int width, int height, ChromaSubsampling chroma, bool fragment_path);
+	bool init(Vulkan::Device *device, int width, int height, ChromaSubsampling chroma, bool fragment_path,
+	          bool ll_only_wavelets = false);
+
+	uint32_t get_level_width(int level) const { return uint32_t(aligned_width >> (level + 1)); }
+	uint32_t get_level_height(int level) const { return uint32_t(aligned_height >> (level + 1)); }
 
 	Vulkan::Device *device = nullptr;
 	Vulkan::ImageHandle wavelet_img_low_res;
@@ -206,6 +210,7 @@ struct WaveletBuffers
 
 	bool use_readonly_texel_buffer = false;
 	bool fragment_path = false;
+	bool ll_only_wavelets = false;
 
 protected:
 	void init_samplers();
