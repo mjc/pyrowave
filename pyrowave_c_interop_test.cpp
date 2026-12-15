@@ -2640,6 +2640,114 @@ static void test_extended_ycbcr_interop()
 	}
 }
 
+static void test_pipeline_cache()
+{
+	pyrowave_device dev = nullptr;
+	if (pyrowave_create_default_device(&dev) != PYROWAVE_SUCCESS)
+		exit(EXIT_FAILURE);
+
+	size_t cache_size = 0;
+	if (pyrowave_device_init_pipeline_cache(nullptr, nullptr, 0) != PYROWAVE_ERROR_INVALID_ARGUMENT)
+		exit(EXIT_FAILURE);
+	if (pyrowave_device_init_pipeline_cache(dev, nullptr, 16) != PYROWAVE_ERROR_INVALID_ARGUMENT)
+		exit(EXIT_FAILURE);
+	if (pyrowave_device_get_pipeline_cache_data(nullptr, nullptr, &cache_size) != PYROWAVE_ERROR_INVALID_ARGUMENT)
+		exit(EXIT_FAILURE);
+	if (pyrowave_device_get_pipeline_cache_data(dev, nullptr, nullptr) != PYROWAVE_ERROR_INVALID_ARGUMENT)
+		exit(EXIT_FAILURE);
+
+	// Querying before init_pipeline_cache must succeed safely on both legacy and pipeline_binary devices.
+	if (pyrowave_device_get_pipeline_cache_data(dev, nullptr, &cache_size) != PYROWAVE_SUCCESS)
+		exit(EXIT_FAILURE);
+
+	if (pyrowave_device_init_pipeline_cache(dev, nullptr, 0) != PYROWAVE_SUCCESS)
+		exit(EXIT_FAILURE);
+
+	auto run_decode_frame = [](pyrowave_device d) {
+		constexpr int width = 256;
+		constexpr int height = 256;
+		pyrowave_decoder_create_info dec_info = {};
+		dec_info.device = d;
+		dec_info.width = width;
+		dec_info.height = height;
+		dec_info.chroma = PYROWAVE_CHROMA_SUBSAMPLING_420;
+		dec_info.fragment_path = false;
+		pyrowave_decoder dec = nullptr;
+		if (pyrowave_decoder_create(&dec_info, &dec) != PYROWAVE_SUCCESS)
+			exit(EXIT_FAILURE);
+
+		std::vector<uint8_t> y(width * height, 0);
+		std::vector<uint8_t> cb((width / 2) * (height / 2), 0);
+		std::vector<uint8_t> cr((width / 2) * (height / 2), 0);
+		pyrowave_cpu_buffer buf = {};
+		buf.width = width;
+		buf.height = height;
+		buf.format = PYROWAVE_CPU_BUFFER_FORMAT_YUV420P;
+		buf.data[0] = y.data();
+		buf.data[1] = cb.data();
+		buf.data[2] = cr.data();
+		buf.plane_size_in_bytes[0] = y.size();
+		buf.plane_size_in_bytes[1] = cb.size();
+		buf.plane_size_in_bytes[2] = cr.size();
+		buf.row_stride_in_bytes[0] = width;
+		buf.row_stride_in_bytes[1] = width / 2;
+		buf.row_stride_in_bytes[2] = width / 2;
+
+		pyrowave_decoder_clear(dec);
+		if (pyrowave_decoder_decode_cpu_buffer_synchronous(dec, &buf) != PYROWAVE_SUCCESS)
+			exit(EXIT_FAILURE);
+		pyrowave_decoder_destroy(dec);
+	};
+
+	run_decode_frame(dev);
+
+	cache_size = 0;
+	if (pyrowave_device_get_pipeline_cache_data(dev, nullptr, &cache_size) != PYROWAVE_SUCCESS || cache_size == 0)
+		exit(EXIT_FAILURE);
+
+	std::vector<uint8_t> cache_bytes(cache_size);
+	if (cache_size > 1)
+	{
+		size_t too_small = cache_size - 1;
+		if (pyrowave_device_get_pipeline_cache_data(dev, cache_bytes.data(), &too_small) != PYROWAVE_ERROR_INVALID_ARGUMENT)
+			exit(EXIT_FAILURE);
+		if (too_small != cache_size)
+			exit(EXIT_FAILURE);
+	}
+
+	size_t written = cache_bytes.size();
+	if (pyrowave_device_get_pipeline_cache_data(dev, cache_bytes.data(), &written) != PYROWAVE_SUCCESS ||
+	    written != cache_size)
+		exit(EXIT_FAILURE);
+
+	pyrowave_device_destroy(dev);
+
+	// Recreate device, seed from caller-owned bytes, and verify decode + re-serialization.
+	pyrowave_device dev2 = nullptr;
+	if (pyrowave_create_default_device(&dev2) != PYROWAVE_SUCCESS)
+		exit(EXIT_FAILURE);
+	if (pyrowave_device_init_pipeline_cache(dev2, cache_bytes.data(), cache_bytes.size()) != PYROWAVE_SUCCESS)
+		exit(EXIT_FAILURE);
+
+	// Caller can free/clobber its buffer immediately after init_pipeline_cache returns.
+	std::fill(cache_bytes.begin(), cache_bytes.end(), 0);
+	cache_bytes.clear();
+
+	run_decode_frame(dev2);
+
+	size_t cache_size2 = 0;
+	if (pyrowave_device_get_pipeline_cache_data(dev2, nullptr, &cache_size2) != PYROWAVE_SUCCESS || cache_size2 == 0)
+		exit(EXIT_FAILURE);
+
+	std::vector<uint8_t> cache_bytes2(cache_size2);
+	size_t written2 = cache_bytes2.size();
+	if (pyrowave_device_get_pipeline_cache_data(dev2, cache_bytes2.data(), &written2) != PYROWAVE_SUCCESS ||
+	    written2 != cache_size2)
+		exit(EXIT_FAILURE);
+
+	pyrowave_device_destroy(dev2);
+}
+
 int main(int argc, char **argv)
 {
 #ifdef _WIN32
@@ -2676,6 +2784,9 @@ int main(int argc, char **argv)
 	(void)argc;
 	(void)argv;
 #endif
+
+	printf("Running pipeline cache roundtrip test ...\n");
+	test_pipeline_cache();
 
 	test_extended_ycbcr_interop();
 

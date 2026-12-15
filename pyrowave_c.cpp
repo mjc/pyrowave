@@ -45,6 +45,7 @@ struct pyrowave_device_opaque
 	Device device;
 	VkCommandBuffer cmd = VK_NULL_HANDLE;
 	CommandBuffer::Type queue_type = CommandBuffer::Type::Generic;
+	bool pipeline_cache_initialized = false;
 };
 
 void pyrowave_device_set_command_buffer(pyrowave_device device, VkCommandBuffer cmd)
@@ -437,6 +438,60 @@ pyrowave_device_set_queue_type(pyrowave_device device, VkQueueFlagBits queue_fla
 	if (queue_flags != VK_QUEUE_GRAPHICS_BIT && queue_flags != VK_QUEUE_COMPUTE_BIT)
 		return PYROWAVE_ERROR_INVALID_ARGUMENT;
 	device->queue_type = queue_flags == VK_QUEUE_GRAPHICS_BIT ? CommandBuffer::Type::Generic : CommandBuffer::Type::AsyncCompute;
+	return PYROWAVE_SUCCESS;
+}
+
+pyrowave_result
+pyrowave_device_init_pipeline_cache(pyrowave_device device, const void *data, size_t size)
+{
+	if (!device || (size > 0 && !data))
+		return PYROWAVE_ERROR_INVALID_ARGUMENT;
+
+	Util::set_thread_logging_interface(&null_logger);
+	if (!device->device.init_pipeline_cache(static_cast<const uint8_t *>(data), size, false))
+		return PYROWAVE_ERROR_GENERIC;
+
+	device->pipeline_cache_initialized = true;
+	return PYROWAVE_SUCCESS;
+}
+
+pyrowave_result
+pyrowave_device_get_pipeline_cache_data(pyrowave_device device, void *data, size_t *size)
+{
+	if (!device || !size)
+		return PYROWAVE_ERROR_INVALID_ARGUMENT;
+
+	Util::set_thread_logging_interface(&null_logger);
+	if (!device->device.get_device_features().pipeline_binary_features.pipelineBinaries &&
+	    !device->pipeline_cache_initialized)
+	{
+		*size = 0;
+		return PYROWAVE_SUCCESS;
+	}
+
+	size_t required = device->device.get_pipeline_cache_size();
+	if (!data)
+	{
+		*size = required;
+		return PYROWAVE_SUCCESS;
+	}
+
+	if (required == 0)
+	{
+		*size = 0;
+		return PYROWAVE_SUCCESS;
+	}
+
+	if (*size < required)
+	{
+		*size = required;
+		return PYROWAVE_ERROR_INVALID_ARGUMENT;
+	}
+
+	if (!device->device.get_pipeline_cache_data(static_cast<uint8_t *>(data), required))
+		return PYROWAVE_ERROR_GENERIC;
+
+	*size = required;
 	return PYROWAVE_SUCCESS;
 }
 
