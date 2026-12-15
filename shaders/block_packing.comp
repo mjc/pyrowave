@@ -287,10 +287,14 @@ void main()
     if (payload_total_words != 0u)
         payload_total_words += HeaderSize;
 
-    uint global_payload_offset = 0u;
-    if (writes_header && payload_total_words != 0u)
-        global_payload_offset = atomicAdd(payload_data.bitstream_payload_counter, payload_total_words);
-    global_payload_offset = subgroupShuffle(global_payload_offset, gl_SubgroupInvocationID | 15u);
+    uint hdr_words = writes_header ? payload_total_words : 0u;
+    uint sg_total_words = subgroupAdd(hdr_words);
+    uint sg_word_offset = subgroupExclusiveAdd(hdr_words);
+    uint sg_base_word = 0u;
+    if (sg_total_words != 0u && subgroupElect())
+        sg_base_word = atomicAdd(payload_data.bitstream_payload_counter, sg_total_words);
+    sg_base_word = subgroupBroadcastFirst(sg_base_word);
+    uint global_payload_offset = subgroupShuffle(sg_base_word + sg_word_offset, gl_SubgroupInvocationID | 15u);
 
     if (writes_header)
     {
@@ -307,6 +311,9 @@ void main()
 
         bitstream_meta.packets[block_index] = BitstreamPacket(global_payload_offset, payload_total_words);
     }
+
+    if (sg_total_words == 0u)
+        return;
 
     uint total_subblocks = bitCount(local_ballot);
 

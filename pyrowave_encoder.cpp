@@ -375,6 +375,10 @@ bool Encoder::Impl::analyze_rdo(CommandBuffer &cmd)
 	auto start_analyze = cmd.write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
 	cmd.begin_region("DWT analyze");
 	cmd.set_program(shaders.analyze_rate_control);
+	cmd.set_storage_buffer(0, 0, *bucket_buffer);
+	cmd.set_storage_buffer(0, 1, *block_stat_buffer);
+	cmd.set_storage_buffer(0, 2, *rdo_block_buckets);
+	cmd.set_storage_buffer(0, 3, *rdo_block_savings);
 
 	if (device->supports_subgroup_size_log2(true, 4, 6))
 	{
@@ -419,11 +423,6 @@ bool Encoder::Impl::analyze_rdo(CommandBuffer &cmd)
 				push.block_index_shamt = Util::floor_log2(compute_block_count_per_subdivision(block_count_32x32));
 
 				cmd.push_constants(&push, 0, sizeof(push));
-
-				cmd.set_storage_buffer(0, 0, *bucket_buffer);
-				cmd.set_storage_buffer(0, 1, *block_stat_buffer);
-				cmd.set_storage_buffer(0, 2, *rdo_block_buckets);
-				cmd.set_storage_buffer(0, 3, *rdo_block_savings);
 
 				cmd.dispatch((level_width + 31) / 32, (level_height + 31) / 32, 1);
 			}
